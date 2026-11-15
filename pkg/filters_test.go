@@ -1,0 +1,168 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/srclosson/object-datasource/pkg/models"
+)
+
+// Table-driven per the kubernetes-drilldown CONTRACTS convention: every
+// canonical filter × dialect × operator is pinned as an exact expected string.
+func TestCompileFilters(t *testing.T) {
+	cases := []struct {
+		name    string
+		dsType  string
+		filters []models.Filter
+		want    string
+		wantErr string
+	}{
+		{
+			name:    "no filters compiles to nothing",
+			dsType:  "prometheus",
+			filters: nil,
+			want:    "",
+		},
+		{
+			name:    "unsupported dialect ignores filters",
+			dsType:  "grafana-testdata-datasource",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "error"}},
+			want:    "",
+		},
+		{
+			name:    "errors only on prometheus",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "error"}},
+			want:    `, span_status="2"`,
+		},
+		{
+			name:    "not-errors on prometheus",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "status.code", Op: "!=", Value: "error"}},
+			want:    `, span_status!="2"`,
+		},
+		{
+			name:    "ok on prometheus",
+			dsType:  "victoriametrics",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "ok"}},
+			want:    `, span_status="1"`,
+		},
+		{
+			name:    "unknown status value errors",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "wobbly"}},
+			wantErr: `status.code value "wobbly" has no span_status mapping`,
+		},
+		{
+			name:    "errors only on loki",
+			dsType:  "loki",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "error"}},
+			want:    `, severity_text=~"(?i)error"`,
+		},
+		{
+			name:    "dotted keys underscore for promql",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "http.route", Op: "=", Value: "/api/v1/pay"}},
+			want:    `, http_route="/api/v1/pay"`,
+		},
+		{
+			name:    "dotted keys underscore for logql",
+			dsType:  "loki",
+			filters: []models.Filter{{Key: "service.name", Op: "=~", Value: "payments-.*"}},
+			want:    `, service_name=~"payments-.*"`,
+		},
+		{
+			name:    "literal values escape quotes and backslashes",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "env", Op: "=", Value: `bad"q\`}},
+			want:    `, env="bad\"q\\"`,
+		},
+		{
+			name:   "several filters join with a comma-space prefix",
+			dsType: "prometheus",
+			filters: []models.Filter{
+				{Key: "status.code", Op: "=", Value: "error"},
+				{Key: "http.route", Op: "=", Value: "/x"},
+			},
+			want: `, span_status="2", http_route="/x"`,
+		},
+		{
+			name:    "regex op validates the value",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "http.route", Op: "=~", Value: "/["}},
+			wantErr: "value is not a valid regex",
+		},
+		{
+			name:    "unknown operator errors",
+			dsType:  "prometheus",
+			filters: []models.Filter{{Key: "env", Op: "=>", Value: "x"}},
+			wantErr: `unsupported operator "=>"`,
+		},
+		{
+			name:    "loki refuses non-error status for now",
+			dsType:  "loki",
+			filters: []models.Filter{{Key: "status.code", Op: "=", Value: "ok"}},
+			wantErr: "has no severity mapping",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := compileFilters(tc.dsType, tc.filters)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v (fragment %q)", tc.wantErr, err, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The empty fragment starts with no comma, the non-empty one does, so link
+// models can write {service="${service}"${__filters:raw}} — pinned here.
+func TestFilterFragmentJoining(t *testing.T) {
+	fragment, err := compileFilters("prometheus", []models.Filter{{Key: "http.route", Op: "=", Value: "/x"}})
+	if err != nil || fragment[len(fragment)-1] == ',' {
+		t.Fatalf("fragment must not end with a comma, got %q (err %v)", fragment, err)
+	}
+	empty, err := compileFilters("prometheus", nil)
+	if err != nil || empty != "" {
+		t.Fatalf("empty filters must compile to exactly %q, got %q (err %v)", "", empty, err)
+	}
+}
+
+func TestRequireFiltersMarker(t *testing.T) {
+	if err := requireFiltersMarker(map[string]any{
+		"expr": `sum by (http_route) (rate(traces_span_metrics_calls{service_name="${service}"${__filters:raw}}[${__interval}]))`,
+	}); err != nil {
+		t.Fatalf("marker present but reported missing: %v", err)
+	}
+	if err := requireFiltersMarker(map[string]any{
+		"expr": `sum(rate(traces_span_metrics_calls{service_name="${service}"}[5m]))`,
+	}); err == nil {
+		t.Fatal("filters with nowhere to go must fail loudly")
+	}
+}
+
+// End to end through interpolate: a link model with the marker picks up the
+// compiled fragment exactly where the author put it.
+func TestFiltersThroughInterpolate(t *testing.T) {
+	model := map[string]any{
+		"expr": `sum by (http_route) (rate(traces_span_metrics_calls{service_name="${service}"${__filters:raw}}[${__interval}]))`,
+	}
+	vars := map[string]models.VarValue{
+		"service":   {"payments-api"},
+		"__filters": {`, span_status="2"`},
+	}
+	interpolate(model, vars, "prometheus")
+	want := `sum by (http_route) (rate(traces_span_metrics_calls{service_name="payments-api", span_status="2"}[${__interval}]))`
+	if model["expr"] != want {
+		t.Fatalf("interpolated expr:\n got %q\nwant %q", model["expr"], want)
+	}
+}

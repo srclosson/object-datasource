@@ -85,7 +85,28 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
-	interpolate(model, oq.Variables, link.Datasource().Type)
+	fragment, err := compileFilters(link.Datasource().Type, oq.Filters)
+	if err != nil {
+		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+	}
+	marker := requireFiltersMarker(model) == nil
+	if len(oq.Filters) > 0 {
+		if !canCompileFilters(link.Datasource().Type) {
+			fragment = "" // filters have no dialect here; the log below says so
+			backend.Logger.Debug("Filters ignored: this target datasource type has no canonical-filter dialect yet",
+				"link", link.Name, "datasourceType", link.Datasource().Type)
+		} else if !marker {
+			return backend.ErrDataResponse(backend.StatusBadRequest,
+				"the query carries canonical filters but the link's query has no ${__filters:raw} marker to inject them into")
+		}
+	}
+	// Inject whenever filters were sent, or the marker would otherwise reach
+	// the target; interpolate also handles the empty-fragment case above.
+	vars := oq.Variables
+	if len(oq.Filters) > 0 || marker {
+		vars = mergeVars(vars, map[string]models.VarValue{"__filters": {fragment}})
+	}
+	interpolate(model, vars, link.Datasource().Type)
 	md := d.settings.MetadataFor(link)
 	res, err := d.cache.query(ctx, orgID, model, q.TimeRange, d.settings.CacheTTL(md), fromAlert,
 		func(tr backend.TimeRange) (backend.DataResponse, error) {

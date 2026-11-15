@@ -2,6 +2,18 @@ import { DataSourceJsonData } from '@grafana/data';
 import { DataQuery } from '@grafana/schema';
 
 /**
+ * One canonical (semantic-convention) filter, e.g. {key: "status.code", op: "=", value: "error"}.
+ * Keys are semantic-convention names only; the backend compiles them per target
+ * datasource dialect and injects them where a link's query carries ${__filters:raw}.
+ * The value is a literal for '=' and '!=', a regex for '=~' and '!~'.
+ */
+export interface CanonicalFilter {
+  key: string;
+  op: '=' | '!=' | '=~' | '!~';
+  value: string;
+}
+
+/**
  * A panel's or alert rule's query: a reference to a query link, which the backend resolves
  * from the datasource settings each time it runs
  */
@@ -11,6 +23,8 @@ export interface ObjectQuery extends DataQuery {
   name?: string;
   /** Values of the dashboard variables the link's query uses, filled in when the query runs */
   variables?: Record<string, string | string[]>;
+  /** Canonical filters applied to the link's operation; compiled per dialect server-side */
+  filters?: CanonicalFilter[];
 }
 
 /**
