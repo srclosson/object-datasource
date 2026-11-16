@@ -46,6 +46,16 @@ type jsonData struct {
 	QueryLinks []QueryLink         `json:"queryLinks,omitempty"`
 	Folders    map[string]Metadata `json:"folders,omitempty"`
 	Cache      CacheSettings       `json:"cache,omitempty"`
+	// StatusMapping re-points the canonical status.code filter at a fleet'
+	// actual labels, per dialect: {"promql": {"error": "<matcher fragment>"},
+	// "loki": {"error": "<matcher fragment>"}}. A fragment is a whole
+	// matcher (label + operator + value) used verbatim for the '=' op, and
+	// operator-negated for '!='. The built-in contract mappings (contract
+	// §5) apply when omitted.
+	StatusMapping map[string]map[string]string `json:"statusMapping,omitempty"`
+	// UsageEvents turns on structured usage-event log lines (platform
+	// efficacy telemetry, contract §7) for queries through this bridge.
+	UsageEvents bool `json:"usageEvents,omitempty"`
 }
 
 // CacheSettings configure the query cache
@@ -76,6 +86,10 @@ type Settings struct {
 	// Folders is the metadata of folders in the tree, by path
 	Folders map[string]Metadata
 	Cache   CacheSettings
+	// StatusMapping re-points canonical status.code filters at fleet labels
+	StatusMapping map[string]map[string]string
+	// UsageEvents emits structured query usage log lines
+	UsageEvents bool
 }
 
 // LoadSettings reads Settings from the datasource configuration
@@ -92,6 +106,8 @@ func LoadSettings(config backend.DataSourceInstanceSettings) (*Settings, error) 
 		QueryLinks:          jd.QueryLinks,
 		Folders:             jd.Folders,
 		Cache:               jd.Cache,
+		StatusMapping:       jd.StatusMapping,
+		UsageEvents:         jd.UsageEvents,
 	}
 	settings.Cache.RedisAddress = strings.TrimSpace(settings.Cache.RedisAddress)
 	settings.Cache.RedisPassword = config.DecryptedSecureJSONData["redisPassword"]

@@ -38,7 +38,7 @@ func canCompileFilters(dsType string) bool {
 // compileFilters compiles canonical filters into one dialect fragment. The
 // fragment is either empty (no filters) or begins with ", " — so a link model
 // can write: {service_name="${service}"${__filters:raw}}
-func compileFilters(dsType string, filters []models.Filter) (string, error) {
+func compileFilters(dsType string, filters []models.Filter, overrides map[string]map[string]string) (string, error) {
 	if len(filters) == 0 || !canCompileFilters(dsType) {
 		return "", nil
 	}
@@ -48,7 +48,7 @@ func compileFilters(dsType string, filters []models.Filter) (string, error) {
 	}
 	parts := make([]string, 0, len(filters))
 	for _, f := range filters {
-		m, err := compileFilter(dialect, f)
+		m, err := compileFilter(dialect, f, overrides)
 		if err != nil {
 			return "", fmt.Errorf("filter %s%s%s: %w", f.Key, f.Op, f.Value, err)
 		}
@@ -58,11 +58,11 @@ func compileFilters(dsType string, filters []models.Filter) (string, error) {
 }
 
 // compileFilter compiles one canonical filter into one matcher string.
-func compileFilter(dialect string, f models.Filter) (string, error) {
+func compileFilter(dialect string, f models.Filter, overrides map[string]map[string]string) (string, error) {
 	// status.code is a whole-matcher key: its mapping depends on the dialect
 	// and cannot be assembled as label+op+value.
 	if f.Key == "status.code" {
-		return compileStatus(dialect, f)
+		return compileStatus(dialect, f, overrides)
 	}
 	label := dialectLabel(f.Key)
 	switch f.Op {
@@ -79,9 +79,23 @@ func compileFilter(dialect string, f models.Filter) (string, error) {
 }
 
 // compileStatus maps the canonical status.code filter per dialect: the span
-// metrics' span_status label for the Prometheus family, severity for Loki
-// (semantic-contract §5).
-func compileStatus(dialect string, f models.Filter) (string, error) {
+// metrics' span_status label for the Prometheus family, severity_text for
+// Loki (semantic-contract §5's built-in mappings), overridden per fleet by
+// the bridge datasource's jsonData.statusMapping fragments when provided
+// (written by the inventory generator from the fleet's recorded facts; a
+// fragment is a whole matcher, used verbatim for '=' and negated to '!='
+// for the inverse).
+func compileStatus(dialect string, f models.Filter, overrides map[string]map[string]string) (string, error) {
+	if fragment, ok := overrides[dialect][f.Value]; ok {
+		if f.Op == "!=" {
+			if i := strings.Index(fragment, "="); i >= 0 {
+				fragment = fragment[:i] + "!" + fragment[i:]
+			} else {
+				return "", fmt.Errorf("status override for %s/%q has no operator to negate", dialect, f.Value)
+			}
+		}
+		return fragment, nil
+	}
 	switch dialect {
 	case "promql":
 		switch f.Value {

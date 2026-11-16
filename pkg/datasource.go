@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/instancemgmt"
@@ -85,7 +86,7 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
-	fragment, err := compileFilters(link.Datasource().Type, oq.Filters)
+	fragment, err := compileFilters(link.Datasource().Type, oq.Filters, d.settings.StatusMapping)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
@@ -108,12 +109,29 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	}
 	interpolate(model, vars, link.Datasource().Type)
 	md := d.settings.MetadataFor(link)
+	started := time.Now()
 	res, err := d.cache.query(ctx, orgID, model, q.TimeRange, d.settings.CacheTTL(md), fromAlert,
 		func(tr backend.TimeRange) (backend.DataResponse, error) {
 			return d.grafana.query(ctx, orgID, model, tr, fromAlert)
 		})
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
+	}
+	if d.settings.UsageEvents {
+		// Contract §7 platform-efficacy telemetry: one structured line per
+		// operation run. The link's tree path carries the service identity
+		// (folder + op), and both the drilldown and Aiden ride this
+		// chokepoint, so MTTI analytics can join across apps.
+		backend.Logger.Info("usage event",
+			"org_id", orgID,
+			"link", link.Name,
+			"target_type", link.Datasource().Type,
+			"range_from_ms", q.TimeRange.From.UnixMilli(),
+			"range_to_ms", q.TimeRange.To.UnixMilli(),
+			"range_ms", q.TimeRange.To.Sub(q.TimeRange.From).Milliseconds(),
+			"latency_ms", time.Since(started).Milliseconds(),
+			"filtered", len(oq.Filters) > 0,
+			"from_alert", fromAlert)
 	}
 	for _, f := range res.Frames {
 		f.RefID = q.RefID

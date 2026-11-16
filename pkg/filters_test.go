@@ -107,7 +107,7 @@ func TestCompileFilters(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := compileFilters(tc.dsType, tc.filters)
+			got, err := compileFilters(tc.dsType, tc.filters, nil)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("want error containing %q, got %v (fragment %q)", tc.wantErr, err, got)
@@ -124,14 +124,40 @@ func TestCompileFilters(t *testing.T) {
 	}
 }
 
+func TestFleetStatusOverrides(t *testing.T) {
+	// The stephgen fleet's recorded facts: spanmetrics on VictoriaMetrics
+	// labels status_code ("STATUS_CODE_ERROR"); Loki labels level ("ERROR").
+	overrides := map[string]map[string]string{
+		"promql": {"error": `status_code=~"(?i)(status_code_error|error)"`},
+		"loki":   {"error": `level=~"ERROR"`},
+	}
+	frag, err := compileFilters("prometheus", []models.Filter{{Key: "status.code", Op: "=", Value: "error"}}, overrides)
+	if err != nil || frag != `, status_code=~"(?i)(status_code_error|error)"` {
+		t.Fatalf("promql override: got %q err %v", frag, err)
+	}
+	frag, err = compileFilters("prometheus", []models.Filter{{Key: "status.code", Op: "!=", Value: "error"}}, overrides)
+	if err != nil || frag != `, status_code!=~"(?i)(status_code_error|error)"` {
+		t.Fatalf("promql negated override: got %q err %v", frag, err)
+	}
+	frag, err = compileFilters("loki", []models.Filter{{Key: "status.code", Op: "=", Value: "error"}}, overrides)
+	if err != nil || frag != `, level=~"ERROR"` {
+		t.Fatalf("logql override: got %q err %v", frag, err)
+	}
+	// Without overrides the built-in contract mappings still apply.
+	frag, err = compileFilters("prometheus", []models.Filter{{Key: "status.code", Op: "=", Value: "error"}}, nil)
+	if err != nil || frag != `, span_status="2"` {
+		t.Fatalf("built-in mapping: got %q err %v", frag, err)
+	}
+}
+
 // The empty fragment starts with no comma, the non-empty one does, so link
 // models can write {service="${service}"${__filters:raw}} — pinned here.
 func TestFilterFragmentJoining(t *testing.T) {
-	fragment, err := compileFilters("prometheus", []models.Filter{{Key: "http.route", Op: "=", Value: "/x"}})
+	fragment, err := compileFilters("prometheus", []models.Filter{{Key: "http.route", Op: "=", Value: "/x"}}, nil)
 	if err != nil || fragment[len(fragment)-1] == ',' {
 		t.Fatalf("fragment must not end with a comma, got %q (err %v)", fragment, err)
 	}
-	empty, err := compileFilters("prometheus", nil)
+	empty, err := compileFilters("prometheus", nil, nil)
 	if err != nil || empty != "" {
 		t.Fatalf("empty filters must compile to exactly %q, got %q (err %v)", "", empty, err)
 	}
