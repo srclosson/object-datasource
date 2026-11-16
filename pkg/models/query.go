@@ -20,6 +20,15 @@ type ObjectQuery struct {
 	// package) and injected where the link's query carries a ${__filters:raw} marker.
 	// Keys are semantic-convention names only; dialect labels never cross this boundary.
 	Filters []Filter `json:"filters,omitempty"`
+	// Verb selects a canonical question (verb layer, docs/verbs-layer.md) instead of a
+	// link: the backend synthesizes the target dialect's entire query. LinkID/Name are
+	// ignored when Verb is set.
+	Verb string `json:"verb,omitempty"`
+	// Target is the datasource the verb runs against
+	Target DataSourceRef `json:"target,omitempty"`
+	// Params are the verb's canonical parameters (e.g. metric: "service.call.rate" for
+	// aggregate). Values are canonical only; dialect terms never cross this boundary.
+	Params map[string]VarValue `json:"params,omitempty"`
 }
 
 // Filter is one canonical filter: a semantic-convention key, a comparison

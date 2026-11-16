@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/instancemgmt"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/srclosson/object-datasource/pkg/models"
 )
 
@@ -75,6 +77,9 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	var oq models.ObjectQuery
 	if err := json.Unmarshal(q.JSON, &oq); err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, fmt.Sprintf("can't read the query: %v", err))
+	}
+	if oq.Verb != "" {
+		return d.verbQuery(ctx, orgID, oq, q, fromAlert)
 	}
 	if oq.LinkID == "" && oq.Name == "" {
 		return backend.ErrDataResponse(backend.StatusBadRequest, "no query link selected")
@@ -163,6 +168,63 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	}
 	tables, errs := d.labelTables(ctx, orgID, md.LabelLookups, oq.Variables, q.TimeRange)
 	decorate(res.Frames, link.Name, md, tables, errs)
+	return res
+}
+
+// verbQuery answers one canonical question: the verb layer (docs/verbs-layer.md)
+// synthesizes the target dialect's whole query, runs it through Grafana's API
+// exactly like a link's query (same cache, same service account), and stamps
+// the result's data type (which OTel signal, which visualization) on every frame.
+func (d *Datasource) verbQuery(ctx context.Context, orgID int64, oq models.ObjectQuery, q backend.DataQuery, fromAlert bool) backend.DataResponse {
+	if oq.Target.UID == "" {
+		return backend.ErrDataResponse(backend.StatusBadRequest, "a verb query needs a target datasource")
+	}
+	model, sig, md, err := synthesizeVerb(oq, q)
+	if err != nil {
+		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+	}
+	started := time.Now()
+	res, err := d.cache.query(ctx, orgID, model, q.TimeRange, d.settings.CacheTTL(models.Metadata{}), fromAlert,
+		func(tr backend.TimeRange) (backend.DataResponse, error) {
+			return d.grafana.query(ctx, orgID, model, tr, fromAlert)
+		})
+	if err != nil {
+		return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
+	}
+	if d.settings.UsageEvents {
+		ev := map[string]any{
+			"event":       "verb_run",
+			"org_id":      orgID,
+			"verb":        oq.Verb,
+			"params":      fmt.Sprintf("%v", oq.Params),
+			"signal":      fmt.Sprintf("%v", sig.Signals),
+			"target_type": oq.Target.Type,
+			"latency_ms":  time.Since(started).Milliseconds(),
+			"from_alert":  fromAlert,
+		}
+		backend.Logger.Info("usage event",
+			"org_id", orgID,
+			"verb", oq.Verb,
+			"target_type", oq.Target.Type,
+			"latency_ms", time.Since(started).Milliseconds(),
+			"from_alert", fromAlert)
+		d.usage.emit(ev)
+	}
+	for i, f := range res.Frames {
+		f.RefID = q.RefID
+		typed := *f
+		typed.Meta = &data.FrameMeta{
+			Type:                    sig.GrafanaType,
+			PreferredVisualization:  sig.Vis,
+			Custom: map[string]any{
+				"otel_signal":  strings.Join(sig.Signals, ","),
+				"derived_from": strings.Join(sig.DerivedFrom, ","),
+				"verb":         oq.Verb,
+			},
+		}
+		decorate(data.Frames{&typed}, oq.Verb+"() "+oq.Target.UID, md, nil, nil)
+		res.Frames[i] = &typed
+	}
 	return res
 }
 

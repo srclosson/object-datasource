@@ -160,6 +160,14 @@ become generic *consumers*; anything product-specific is metadata, not code.
   datasource instance; version bumps are a migration, not a surprise.
 - **Grafana alerting integration** — verb queries must satisfy the alerting
   data-frame pipeline; test early.
+- **Never put a model in the translation path.** Verb synthesis is
+  deterministic code, like `compileFilters` — same inputs, same query, every
+  time, testable and cacheable. LLMs belong *outside* the path: as consumers
+  of the verbs (agents), for freehand investigations (where a fixed
+  vocabulary competes with the model and loses), and as a dev-time recipe
+  *author* (drafts get review and tests, then compile deterministically
+  forever). A probabilistic step between question and query quietly breaks
+  alert determinism and costs latency on every drilldown interaction.
 - **Temptation to leak dialect** — the moment a caller can smuggle a raw
   PromQL string through a verb parameter, we lose the standard. Treat it as
   a contract violation, like mixed line-filters today.

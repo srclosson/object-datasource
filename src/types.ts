@@ -25,7 +25,27 @@ export interface ObjectQuery extends DataQuery {
   variables?: Record<string, string | string[]>;
   /** Canonical filters applied to the link's operation; compiled per dialect server-side */
   filters?: CanonicalFilter[];
+  /**
+   * Verb: a canonical question (verb layer, docs/verbs-layer.md) instead of a link link.
+   * The backend synthesizes the target dialect's whole query. When set, linkId/name are ignored.
+   */
+  verb?: Verb;
+  /** The datasource the verb runs against */
+  target?: { uid: string; type?: string };
+  /** The verb's canonical parameters (never dialect terms) */
+  params?: Record<string, string | string[]>;
 }
+
+/** Verbs currently provided (ΔV1) */
+export type Verb = 'services' | 'dependencyGraph' | 'aggregate';
+
+export const VERBS: Verb[] = ['services', 'dependencyGraph', 'aggregate'];
+
+/** Canonical metrics the aggregate verb knows (the dictionary's first entries) */
+export const VERB_METRICS = [
+  { value: 'service.call.rate', label: 'Call rate per service (req/s)' },
+  { value: 'service.p95.latency', label: 'p95 latency per service (ms)' },
+];
 
 /**
  * These are options configured for each DataSource instance

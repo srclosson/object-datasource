@@ -1,0 +1,224 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
+	"github.com/srclosson/object-datasource/pkg/models"
+)
+
+// The verb layer (docs/verbs-layer.md): a canonical question (verb) is
+// synthesized into one full query in the target datasource's dialect, plus
+// a DATA TYPE describing the result. Synthesis is deterministic code — same
+// inputs, same query every time. Recipes are grounded on the estate's real
+// series:
+//
+//	traces_span_metrics_calls_total{service_name}           (spanmetrics connector)
+//	traces_service_graph_request_total{client, server}      (servicegraph connector)
+//	traces_span_metrics_duration_milliseconds_bucket{le, service_name}
+//
+// Two contracts cross this file's boundary; nothing else does:
+//   - canonical vocabulary in (verbs, semconv filters, canonical params)
+//   - the result's data type out: which OTel signal class each frame IS and
+//     how the receiver (panel, alert, agent) should render it. Frames carry
+//     that typing via FrameMeta: Type (dataplane frame type),
+//     PreferredVisualization, and Custom{otel_signal, verb}.
+
+const (
+	spanMetricsCalls    = "traces_span_metrics_calls_total"
+	spanMetricsDuration = "traces_span_metrics_duration_milliseconds_bucket"
+	serviceGraph        = "traces_service_graph_request_total"
+)
+
+// Data typing of a verb result: which OTel signal the frames belong to and
+// how receivers should show them. "Derived" signals mean the frames were
+// synthesized from another signal class (e.g. dependencyGraph is a metric
+// view over traces).
+type SignalType struct {
+	// OTel signal classes the frames carry, in order of dominance.
+	Signals []string `json:"signals,omitempty"`
+	// DerivedFrom names the upstream signal(s) when the frames aggregate
+	// another class (e.g. metrics derived FROM traces).
+	DerivedFrom []string `json:"derivedFrom,omitempty"`
+	// GrafanaType is the dataplane frame type (https://grafana.github.io/dataplane/contract/)
+	GrafanaType data.FrameType `json:"-"`
+	// Vis is the receiver's preferred visualization in Explore/panels
+	Vis data.VisType `json:"-"`
+}
+
+// verbDialectOf maps a target datasource type to a verb dialect, mirroring
+// the filter layer's dialect maps. New dialects register here.
+func verbDialectOf(dsType string) (string, error) {
+	switch {
+	case promqlDialects[dsType]:
+		return "promql", nil
+	case lokiDialects[dsType]:
+		return "loki", nil
+	default:
+		return "", fmt.Errorf(
+			"the verb layer has no dialect for datasource type %q yet (known: prometheus, loki)",
+			dsType)
+	}
+}
+
+// rangeFor is the duration string a count_over_time style verb looks back
+// over: the query's whole time range.
+func rangeFor(q backend.DataQuery) string {
+	return durationStr(q.TimeRange.To.Sub(q.TimeRange.From))
+}
+
+// intervalFor is the duration string a rate-style verb samples at: the
+// panel's computed interval, with a floor so tiny intervals don't rate to
+// nothing.
+func intervalFor(q backend.DataQuery) string {
+	d := q.Interval
+	if d <= 0 {
+		d = time.Minute
+	}
+	if d < 30*time.Second {
+		d = 30 * time.Second
+	}
+	return durationStr(d)
+}
+
+func durationStr(d time.Duration) string {
+	return d.Truncate(time.Second).String()
+}
+
+// param1 returns the verb parameter as a single value
+func param1(oq models.ObjectQuery, key string) (string, error) {
+	v := oq.Params[key]
+	if len(v) == 0 {
+		return "", fmt.Errorf("verb %q needs a %q parameter", oq.Verb, key)
+	}
+	return v[0], nil
+}
+
+// synthesizeVerb builds one verb call: the target's query model plus the
+// result's data type. The model is what /api/ds/query receives, with the
+// fields Grafana owns (datasource, refId, interval, maxDataPoints) applied.
+// Metadata decorates the result without any link.
+func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[string]any, sig SignalType, meta models.Metadata, err error) {
+	dialect, err := verbDialectOf(oq.Target.Type)
+	if err != nil {
+		return nil, SignalType{}, models.Metadata{}, err
+	}
+	var expr, legend string
+	metricParam, metricErr := param1(oq, "metric")
+
+	switch {
+	case oq.Verb == "services":
+		switch dialect {
+		case "promql":
+			expr = fmt.Sprintf("count by (service_name) (count_over_time(%s{%s}[%s]))",
+				spanMetricsCalls, selector(oq, dialect), rangeFor(q))
+		case "loki":
+			expr = fmt.Sprintf("sum by (service_name) (count_over_time({service_name=~\".+\"}%s[%s]))",
+				selector(oq, dialect), rangeFor(q))
+		}
+		sig = SignalType{
+			Signals: []string{"metrics"},
+			GrafanaType: data.FrameTypeTable,
+			Vis:         data.VisTypeTable,
+		}
+		meta = models.Metadata{DisplayName: "services", Unit: "short"}
+	case oq.Verb == "dependencyGraph":
+		if dialect != "promql" {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("dependencyGraph has no %q recipe yet", dialect)
+		}
+		// The servicegraph connector labels edges client/server; the verb
+		// speaks canonical source/destination, so the recipe renames.
+		expr = fmt.Sprintf(
+			"label_replace(label_replace(sum by (client, server) (rate(%s{%s}[%s]))"+
+				", \"source\", \"$1\", \"client\", \"(.*)\")"+
+				", \"destination\", \"$1\", \"server\", \"(.*)\")",
+			serviceGraph, selector(oq, dialect), intervalFor(q))
+		sig = SignalType{
+			Signals: []string{"traces"},
+			DerivedFrom: []string{"traces->metrics"},
+			GrafanaType: data.FrameTypeTable,
+			Vis:         data.VisTypeNodeGraph,
+		}
+		meta = models.Metadata{DisplayName: "service graph", Unit: "reqps"}
+	case oq.Verb == "aggregate":
+		if dialect != "promql" {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate has no %q recipe yet", dialect)
+		}
+		if metricErr != nil {
+			return nil, SignalType{}, models.Metadata{}, metricErr
+		}
+		by := first(oq.Params["by"], "service_name") // canonical: group by service
+		// The metric dictionary (docs/verbs-layer.md §4a): canonical metric
+		// → recipe per state of the world.
+		switch metricParam {
+		case "service.call.rate":
+			expr = fmt.Sprintf("sum by (%s) (rate(%s{%s}[%s]))", by, spanMetricsCalls,
+				selector(oq, dialect), intervalFor(q))
+			meta = models.Metadata{DisplayName: "call rate", Unit: "reqps"}
+		case "service.p95.latency":
+			expr = fmt.Sprintf(
+				"histogram_quantile(0.95, sum by (le, %s) (rate(%s[%s])))",
+				by, spanMetricsDuration, intervalFor(q))
+			meta = models.Metadata{DisplayName: "p95 latency", Unit: "ms"}
+		default:
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
+				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency)", metricParam)
+		}
+		legend = "{{" + by + "}}"
+		sig = SignalType{
+			Signals: []string{"metrics"},
+			DerivedFrom: []string{"traces->metrics"},
+			GrafanaType: data.FrameTypeTimeSeriesLong,
+			Vis:         data.VisTypeGraph,
+		}
+	default:
+		return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
+			"unknown verb %q (known: services, dependencyGraph, aggregate)", oq.Verb)
+	}
+
+	model = map[string]any{
+		"datasource":    oq.Target,
+		"refId":         "A",
+		"expr":          expr,
+		"queryType":     "instant",
+		"instant":       true,
+		"intervalMs":    q.Interval.Milliseconds(),
+		"maxDataPoints": q.MaxDataPoints,
+	}
+	if legend != "" {
+		model["legendFormat"] = legend
+	}
+	return model, sig, meta, nil
+}
+
+// selector compiles the caller's canonical filters into one matcher
+// fragment, reusing the filter layer's compiler — verbs and links share
+// models.Filter, so they share the contract too. An empty filter list
+// yields an empty fragment (used as {...} verbatim in recipes).
+func selector(oq models.ObjectQuery, dialect string) string {
+	if len(oq.Filters) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(oq.Filters))
+	for _, f := range oq.Filters {
+		m, _, err := compileFilter(dialect, f, nil)
+		if err != nil {
+			continue // verbs degrade quietly per the filter layer's rule
+		}
+		parts = append(parts, m)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, ", ")
+}
+
+func first(v models.VarValue, fallback string) string {
+	if len(v) == 0 {
+		return fallback
+	}
+	return v[0]
+}
