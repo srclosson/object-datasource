@@ -56,6 +56,10 @@ type jsonData struct {
 	// UsageEvents turns on structured usage-event log lines (platform
 	// efficacy telemetry, contract §7) for queries through this bridge.
 	UsageEvents bool `json:"usageEvents,omitempty"`
+	// UsageEventsLokiPush, when set, additionally ships each usage event as
+	// a log stream to Loki's push API (in-cluster, no credentials), making
+	// them queryable in dashboards and Aiden.
+	UsageEventsLokiPush string `json:"usageEventsLokiPush,omitempty"`
 }
 
 // CacheSettings configure the query cache
@@ -90,6 +94,8 @@ type Settings struct {
 	StatusMapping map[string]map[string]string
 	// UsageEvents emits structured query usage log lines
 	UsageEvents bool
+	// UsageEventsLokiPush is Loki's push endpoint for the same events
+	UsageEventsLokiPush string
 }
 
 // LoadSettings reads Settings from the datasource configuration
@@ -108,6 +114,7 @@ func LoadSettings(config backend.DataSourceInstanceSettings) (*Settings, error) 
 		Cache:               jd.Cache,
 		StatusMapping:       jd.StatusMapping,
 		UsageEvents:         jd.UsageEvents,
+		UsageEventsLokiPush: jd.UsageEventsLokiPush,
 	}
 	settings.Cache.RedisAddress = strings.TrimSpace(settings.Cache.RedisAddress)
 	settings.Cache.RedisPassword = config.DecryptedSecureJSONData["redisPassword"]

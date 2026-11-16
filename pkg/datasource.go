@@ -27,6 +27,7 @@ type Datasource struct {
 	grafana  grafanaAPI
 	lookups  lookupCache
 	cache    *queryCache
+	usage    *usageEmitter
 }
 
 // NewDatasource creates a datasource instance. Grafana creates a new one whenever the
@@ -40,6 +41,7 @@ func NewDatasource(_ context.Context, s backend.DataSourceInstanceSettings) (ins
 		settings: settings,
 		grafana:  grafanaAPI{client: newHTTPClient(), settings: settings},
 		cache:    &queryCache{store: newStore(settings.Cache)},
+		usage:    newUsageEmitter(settings.UsageEventsLokiPush),
 	}, nil
 }
 
@@ -132,6 +134,18 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 		// operation run. The link's tree path carries the service identity
 		// (folder + op), and both the drilldown and Aiden ride this
 		// chokepoint, so MTTI analytics can join across apps.
+		ev := map[string]any{
+			"event":         "operation_run",
+			"org_id":        orgID,
+			"link":          link.Name,
+			"target_type":   link.Datasource().Type,
+			"range_from_ms": q.TimeRange.From.UnixMilli(),
+			"range_to_ms":   q.TimeRange.To.UnixMilli(),
+			"range_ms":      q.TimeRange.To.Sub(q.TimeRange.From).Milliseconds(),
+			"latency_ms":    time.Since(started).Milliseconds(),
+			"filtered":      len(oq.Filters) > 0,
+			"from_alert":    fromAlert,
+		}
 		backend.Logger.Info("usage event",
 			"org_id", orgID,
 			"link", link.Name,
@@ -142,6 +156,7 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 			"latency_ms", time.Since(started).Milliseconds(),
 			"filtered", len(oq.Filters) > 0,
 			"from_alert", fromAlert)
+		d.usage.emit(ev)
 	}
 	for _, f := range res.Frames {
 		f.RefID = q.RefID
