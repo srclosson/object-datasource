@@ -221,3 +221,62 @@ func requireFiltersMarker(model map[string]any) error {
 	}
 	return fmt.Errorf("the query carries canonical filters but the link's query has no %s marker to inject them into", filtersMarker)
 }
+
+// tokenMarker is the provisioning-safe filter marker (marker contract v2):
+// a literal token that Grafana's provisioning loader keeps verbatim, where
+// every ${...} would be env-expanded away at pod start. The bridge replaces
+// the token with the compiled fragment after variable interpolation. Returns
+// the first occurrence inside the model, or "" when absent.
+const tokenFilters = "@@FILTERS@@"
+
+func tokenMarker(model map[string]any) string {
+	found := ""
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case string:
+			if found == "" && strings.Contains(t, tokenFilters) {
+				found = tokenFilters
+			}
+		case map[string]any:
+			for _, e := range t {
+				walk(e)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	for _, v := range model {
+		walk(v)
+	}
+	return found
+}
+
+// replaceToken substitutes the token marker in every model string. One pass;
+// fragments never contain the token themselves.
+func replaceToken(model map[string]any, token, fragment string) {
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch t := v.(type) {
+		case string:
+			return strings.ReplaceAll(t, token, fragment)
+		case map[string]any:
+			for k, e := range t {
+				t[k] = walk(e)
+			}
+		case []any:
+			for i, e := range t {
+				t[i] = walk(e)
+			}
+		}
+		return v
+	}
+	for k, v := range model {
+		if k == "datasource" || k == "refId" {
+			continue
+		}
+		model[k] = walk(v)
+	}
+}

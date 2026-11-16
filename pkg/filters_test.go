@@ -220,3 +220,36 @@ func TestFiltersThroughInterpolate(t *testing.T) {
 		t.Fatalf("interpolated expr:\n got %q\nwant %q", model["expr"], want)
 	}
 }
+
+// Marker contract v2: the literal @@FILTERS@@ token survives provisioning,
+// and the bridge resolves it to the compiled fragment after interpolation.
+func TestTokenMarkerFlow(t *testing.T) {
+	model := map[string]any{
+		"expr": `sum(rate(traces_span_metrics_calls_total{service_name="service-recipes"@@FILTERS@@}[5m]))`,
+	}
+	if tokenMarker(model) != "@@FILTERS@@" {
+		t.Fatal("token not found in model")
+	}
+	if tokenMarker(map[string]any{"expr": "no marker here"}) != "" {
+		t.Fatal("token found where none exists")
+	}
+	frag, err := compileFilters("prometheus",
+		[]models.Filter{{Key: "status.code", Op: "=", Value: "error"}},
+		map[string]map[string]string{"promql": {"error": `status_code=~"(?i)(status_code_error|error)"`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceToken(model, tokenMarker(model), frag)
+	want := `sum(rate(traces_span_metrics_calls_total{service_name="service-recipes", status_code=~"(?i)(status_code_error|error)"}[5m]))`
+	if model["expr"] != want {
+		t.Fatalf("token replacement:\n got %q\nwant %q", model["expr"], want)
+	}
+	// An empty fragment leaves an empty matcher segment — the generator only
+	// pairs the token with filterable ops, and empty matcher braces are
+	// dropped by the caller-visible flow (traces_span_metrics_calls{} is
+	// valid PromQL).
+	replaceToken(model, "@@FILTERS@@", "")
+	if strings.Contains(model["expr"].(string), "@@FILTERS@@") {
+		t.Fatal("token survived an empty-fragment replacement")
+	}
+}

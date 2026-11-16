@@ -86,28 +86,38 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
+	// Marker contract v2: provisioning files expand every ${...} at pod
+	// start, so generator-written ops carry the literal token @@FILTERS@@
+	// (kept verbatim by provisioning); authored links may still use the
+	// ${__filters:raw} variable. Both resolve to the compiled fragment under
+	// the same loud rules; a compilable dialect given filters with neither
+	// marker is rejected.
 	fragment, err := compileFilters(link.Datasource().Type, oq.Filters, d.settings.StatusMapping)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
-	marker := requireFiltersMarker(model) == nil
-	if len(oq.Filters) > 0 {
-		if !canCompileFilters(link.Datasource().Type) {
-			fragment = "" // filters have no dialect here; the log below says so
-			backend.Logger.Debug("Filters ignored: this target datasource type has no canonical-filter dialect yet",
-				"link", link.Name, "datasourceType", link.Datasource().Type)
-		} else if !marker {
-			return backend.ErrDataResponse(backend.StatusBadRequest,
-				"the query carries canonical filters but the link's query has no ${__filters:raw} marker to inject them into")
-		}
+	varMarker := requireFiltersMarker(model) == nil
+	tokMarker := tokenMarker(model)
+	if len(oq.Filters) > 0 && !canCompileFilters(link.Datasource().Type) {
+		fragment = "" // filters have no dialect here; the log below says so
+		backend.Logger.Debug("Filters ignored: this target datasource type has no canonical-filter dialect yet",
+			"link", link.Name, "datasourceType", link.Datasource().Type)
+	} else if len(oq.Filters) > 0 && !varMarker && tokMarker == "" {
+		return backend.ErrDataResponse(backend.StatusBadRequest,
+			"the query carries canonical filters but the link's query has no @@FILTERS@@ or ${__filters:raw} marker to inject them into")
 	}
-	// Inject whenever filters were sent, or the marker would otherwise reach
-	// the target; interpolate also handles the empty-fragment case above.
+	// Variable-marker path: ride interpolation, also sanitizing a marker that
+	// would otherwise reach the target unresolved.
 	vars := oq.Variables
-	if len(oq.Filters) > 0 || marker {
+	if varMarker {
+		// Filters ride interpolation when present; otherwise the marker
+		// resolves to "" so it never reaches the target unresolved.
 		vars = mergeVars(vars, map[string]models.VarValue{"__filters": {fragment}})
 	}
 	interpolate(model, vars, link.Datasource().Type)
+	if tokMarker != "" {
+		replaceToken(model, tokMarker, fragment)
+	}
 	md := d.settings.MetadataFor(link)
 	started := time.Now()
 	res, err := d.cache.query(ctx, orgID, model, q.TimeRange, d.settings.CacheTTL(md), fromAlert,
