@@ -35,9 +35,12 @@ func canCompileFilters(dsType string) bool {
 	return promqlDialects[dsType] || lokiDialects[dsType]
 }
 
-// compileFilters compiles canonical filters into one dialect fragment. The
-// fragment is either empty (no filters) or begins with ", " — so a link model
-// can write: {service_name="${service}"${__filters:raw}}
+// compileFilters compiles canonical filters into one dialect fragment.
+// Label-match fragments are "inside braces" (joined with ", ", per the
+// marker convention {sel${__filters:raw}}); line-filter fragments are
+// appended after the selector (each self-prefixed with " |=", per
+// {sel}${__filters:raw}). Mixing the two kinds is an error: no link
+// template can host both, and silent mixing would corrupt the query.
 func compileFilters(dsType string, filters []models.Filter, overrides map[string]map[string]string) (string, error) {
 	if len(filters) == 0 || !canCompileFilters(dsType) {
 		return "", nil
@@ -47,34 +50,68 @@ func compileFilters(dsType string, filters []models.Filter, overrides map[string
 		dialect = "promql"
 	}
 	parts := make([]string, 0, len(filters))
+	labelCount, lineCount := 0, 0
 	for _, f := range filters {
-		m, err := compileFilter(dialect, f, overrides)
+		m, isLine, err := compileFilter(dialect, f, overrides)
 		if err != nil {
 			return "", fmt.Errorf("filter %s%s%s: %w", f.Key, f.Op, f.Value, err)
 		}
-		parts = append(parts, m)
+		if isLine {
+			lineCount++
+			parts = append(parts, " |"+m)
+		} else {
+			labelCount++
+			parts = append(parts, m)
+		}
+	}
+	if labelCount > 0 && lineCount > 0 {
+		return "", fmt.Errorf("filters mix label matchers (inside braces) with line filters (after the selector); split them across ops whose markers match")
+	}
+	if lineCount > 0 && len(parts) > 1 {
+		return " " + strings.Join(parts, " |"), nil
+	}
+	if lineCount == 1 {
+		return parts[0], nil
 	}
 	return ", " + strings.Join(parts, ", "), nil
 }
 
-// compileFilter compiles one canonical filter into one matcher string.
-func compileFilter(dialect string, f models.Filter, overrides map[string]map[string]string) (string, error) {
+// compileFilter compiles one canonical filter into one matcher string; the
+// second return marks a line-filter fragment ("|=", appended after the
+// stream selector rather than inside its braces).
+func compileFilter(dialect string, f models.Filter, overrides map[string]map[string]string) (string, bool, error) {
+	// trace.id (and its raw alias): log records carry trace ids in their
+	// content and metadata, not as stream labels — Loki correlates with a
+	// line filter, so a Logs op writes {service_name="${service}"}${__filters:raw}
+	// and a trace.id filter yields {service_name="x"} |= "abc".
+	if dialect == "loki" && (f.Key == "trace.id" || f.Key == "trace_id") {
+		escaped := escapeLiteral(f.Value)
+		switch f.Op {
+		case "=":
+			return `= "` + escaped + `"`, true, nil
+		case "!=":
+			return `!= "` + escaped + `"`, true, nil
+		default:
+			return "", false, fmt.Errorf("trace.id with operator %q is not mapped for Loki", f.Op)
+		}
+	}
 	// status.code is a whole-matcher key: its mapping depends on the dialect
 	// and cannot be assembled as label+op+value.
 	if f.Key == "status.code" {
-		return compileStatus(dialect, f, overrides)
+		m, err := compileStatus(dialect, f, overrides)
+		return m, false, err
 	}
 	label := dialectLabel(f.Key)
 	switch f.Op {
 	case "=", "!=":
-		return label + f.Op + `"` + escapeLiteral(f.Value) + `"`, nil
+		return label + f.Op + `"` + escapeLiteral(f.Value) + `"`, false, nil
 	case "=~", "!~":
 		if _, err := regexp.Compile(f.Value); err != nil {
-			return "", fmt.Errorf("value is not a valid regex: %w", err)
+			return "", false, fmt.Errorf("value is not a valid regex: %w", err)
 		}
-		return label + f.Op + `"` + escapeLiteral(f.Value) + `"`, nil
+		return label + f.Op + `"` + escapeLiteral(f.Value) + `"`, false, nil
 	default:
-		return "", fmt.Errorf("unsupported operator %q", f.Op)
+		return "", false, fmt.Errorf("unsupported operator %q", f.Op)
 	}
 }
 

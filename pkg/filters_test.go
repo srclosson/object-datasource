@@ -124,6 +124,34 @@ func TestCompileFilters(t *testing.T) {
 	}
 }
 
+func TestLineFiltersRejectMixing(t *testing.T) {
+	_, err := compileFilters("loki", []models.Filter{
+		{Key: "status.level", Op: "=", Value: "x"},
+		{Key: "trace.id", Op: "=", Value: "abc"},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "mix label matchers") {
+		t.Fatalf("mixed fragments: got %q err %v", "", err)
+	}
+}
+
+func TestTraceIdLineFilters(t *testing.T) {
+	// Log records carry trace ids in content/metadata, not stream labels:
+	// the canonical trace.id filter compiles to a line filter appended
+	// after the stream selector (the drawer's span-correlated logs ride it).
+	frag, err := compileFilters("loki", []models.Filter{{Key: "trace.id", Op: "=", Value: "abc123"}}, nil)
+	if err != nil || frag != ` |= "abc123"` {
+		t.Fatalf("trace.id '=': got %q err %v", frag, err)
+	}
+	frag, err = compileFilters("loki", []models.Filter{{Key: "trace_id", Op: "=", Value: `a"b`}}, nil)
+	if err != nil || frag != ` |= "a\"b"` {
+		t.Fatalf("trace_id alias + escaping: got %q err %v", frag, err)
+	}
+	frag, err = compileFilters("loki", []models.Filter{{Key: "trace.id", Op: "!", Value: "x"}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "not mapped") {
+		t.Fatalf("unsupported op: got %q err %v", frag, err)
+	}
+}
+
 func TestFleetStatusOverrides(t *testing.T) {
 	// The stephgen fleet's recorded facts: spanmetrics on VictoriaMetrics
 	// labels status_code ("STATUS_CODE_ERROR"); Loki labels level ("ERROR").
