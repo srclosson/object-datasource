@@ -139,3 +139,80 @@ func TestVerbFiltersUseStatusMapping(t *testing.T) {
 		t.Errorf("verb ignored the fleet status mapping: %s", expr)
 	}
 }
+
+func TestAggregateSeriesShapeIsRangeQuery(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.call.rate"}, "shape": {"series"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model["queryType"] != "range" || model["range"] != true || model["instant"] != false {
+		t.Errorf("shape=series should be a range query: %v %v %v", model["queryType"], model["range"], model["instant"])
+	}
+	inst, _, _, _ := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.call.rate"}}, nil)
+	if inst["queryType"] != "instant" || inst["instant"] != true {
+		t.Errorf("default stays instant: %v", inst["queryType"])
+	}
+}
+
+func TestAggregateP95AppliesFilters(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.p95.latency"}},
+		[]models.Filter{{Key: "service.name", Op: "=", Value: "cart"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expr := model["expr"].(string); !strings.Contains(expr, `traces_span_metrics_duration_milliseconds_bucket{service_name="cart"}`) {
+		t.Errorf("p95 should carry the filter: %s", expr)
+	}
+}
+
+func TestAggregateLatencyHistogramIsInstantByLe(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.latency.histogram"}, "shape": {"series"}},
+		[]models.Filter{{Key: "service.name", Op: "=", Value: "cart"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expr := model["expr"].(string)
+	if !strings.Contains(expr, "sum by (le) (increase(traces_span_metrics_duration_milliseconds_bucket{service_name=\"cart\"}[1h0m0s]))") {
+		t.Errorf("unexpected histogram expr: %s", expr)
+	}
+	if model["instant"] != true {
+		t.Errorf("histogram is always instant")
+	}
+}
+
+func TestAggregateDependencyMetrics(t *testing.T) {
+	for metric, want := range map[string]string{
+		"dependency.call.rate":   "traces_service_graph_request_total{client=\"a\\\"b\"}",
+		"dependency.error.rate":  "traces_service_graph_request_failed_total{client=",
+		"dependency.p95.latency": "1000 * histogram_quantile(0.95, sum by (le, server) (rate(traces_service_graph_request_server_seconds_bucket{client=",
+	} {
+		model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+			map[string]models.VarValue{"metric": {metric}, "source": {`a"b`}}, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", metric, err)
+		}
+		expr := model["expr"].(string)
+		if !strings.Contains(expr, want) || !strings.Contains(expr, `"destination"`) {
+			t.Errorf("%s: unexpected expr %s", metric, expr)
+		}
+		if model["legendFormat"] != "{{destination}}" {
+			t.Errorf("%s: legend %v", metric, model["legendFormat"])
+		}
+	}
+	if _, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"dependency.call.rate"}}, nil); err == nil {
+		t.Errorf("dependency metrics need a source")
+	}
+}
+
+func TestAggregateRejectsNonLabelBy(t *testing.T) {
+	_, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.call.rate"}, "by": {"x) or vector(1"}}, nil)
+	if err == nil {
+		t.Errorf("by must be a label list")
+	}
+}

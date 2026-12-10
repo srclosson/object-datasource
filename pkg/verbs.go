@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"fmt"
 	"strings"
 	"time"
@@ -31,7 +32,13 @@ const (
 	spanMetricsCalls    = "traces_span_metrics_calls_total"
 	spanMetricsDuration = "traces_span_metrics_duration_milliseconds_bucket"
 	serviceGraph        = "traces_service_graph_request_total"
+	serviceGraphFailed  = "traces_service_graph_request_failed_total"
+	serviceGraphLatency = "traces_service_graph_request_server_seconds_bucket"
 )
+
+// labelList guards a caller-supplied `by`: label names only, comma-separated,
+// so the parameter can never smuggle PromQL into a recipe.
+var labelList = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(,[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 
 // Data typing of a verb result: which OTel signal the frames belong to and
 // how receivers should show them. "Derived" signals mean the frames were
@@ -109,6 +116,9 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 	}
 	var expr, legend string
 	metricParam, metricErr := param1(oq, "metric")
+	// shape=series asks for a range query (one point per step) instead of
+	// one instant value: sparklines and panels read the same recipe.
+	series := first(oq.Params["shape"], "") == "series"
 
 	switch {
 	case oq.Verb == "services":
@@ -152,6 +162,15 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			return nil, SignalType{}, models.Metadata{}, metricErr
 		}
 		by := first(oq.Params["by"], "service_name") // canonical: group by service
+		if !labelList.MatchString(by) {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: %q is not a label list", by)
+		}
+		// Dependency metrics: this service's outbound calls, from the
+		// servicegraph connector (client → server), keyed by destination.
+		source := escapeLiteral(first(oq.Params["source"], ""))
+		toDestination := func(inner string) string {
+			return fmt.Sprintf("label_replace(%s, \"destination\", \"$1\", \"server\", \"(.*)\")", inner)
+		}
 		// The metric dictionary (docs/verbs-layer.md §4a): canonical metric
 		// → recipe per state of the world.
 		switch metricParam {
@@ -161,14 +180,41 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			meta = models.Metadata{DisplayName: "call rate", Unit: "reqps"}
 		case "service.p95.latency":
 			expr = fmt.Sprintf(
-				"histogram_quantile(0.95, sum by (le, %s) (rate(%s[%s])))",
-				by, spanMetricsDuration, intervalFor(q))
+				"histogram_quantile(0.95, sum by (le, %s) (rate(%s{%s}[%s])))",
+				by, spanMetricsDuration, selector(oq, dialect, statusMapping), intervalFor(q))
 			meta = models.Metadata{DisplayName: "p95 latency", Unit: "ms"}
+		case "service.latency.histogram":
+			// Span counts per duration bucket over the whole range; always
+			// one instant answer (buckets are cumulative, the caller diffs).
+			expr = fmt.Sprintf("sum by (le) (increase(%s{%s}[%s]))",
+				spanMetricsDuration, selector(oq, dialect, statusMapping), rangeFor(q))
+			meta = models.Metadata{DisplayName: "spans per duration bucket", Unit: "short"}
+			by, series = "le", false
+		case "dependency.call.rate", "dependency.error.rate", "dependency.p95.latency":
+			if source == "" {
+				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("%s needs a %q parameter", metricParam, "source")
+			}
+			sel := fmt.Sprintf("client=\"%s\"", source)
+			switch metricParam {
+			case "dependency.call.rate":
+				expr = toDestination(fmt.Sprintf("sum by (server) (rate(%s{%s}[%s]))", serviceGraph, sel, intervalFor(q)))
+				meta = models.Metadata{DisplayName: "outbound call rate", Unit: "reqps"}
+			case "dependency.error.rate":
+				expr = toDestination(fmt.Sprintf("sum by (server) (rate(%s{%s}[%s]))", serviceGraphFailed, sel, intervalFor(q)))
+				meta = models.Metadata{DisplayName: "outbound error rate", Unit: "reqps"}
+			default:
+				expr = toDestination(fmt.Sprintf(
+					"1000 * histogram_quantile(0.95, sum by (le, server) (rate(%s{%s}[%s])))",
+					serviceGraphLatency, sel, intervalFor(q)))
+				meta = models.Metadata{DisplayName: "outbound p95 latency", Unit: "ms"}
+			}
+			by = "destination"
 		default:
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
-				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency)", metricParam)
+				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency, "+
+					"service.latency.histogram, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
 		}
-		legend = "{{" + by + "}}"
+		legend = "{{" + strings.ReplaceAll(by, ",", "}} {{") + "}}"
 		sig = SignalType{
 			Signals: []string{"metrics"},
 			DerivedFrom: []string{"traces->metrics"},
@@ -186,8 +232,12 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		"expr":          expr,
 		"queryType":     "instant",
 		"instant":       true,
+		"range":         false,
 		"intervalMs":    q.Interval.Milliseconds(),
 		"maxDataPoints": q.MaxDataPoints,
+	}
+	if series {
+		model["queryType"], model["instant"], model["range"] = "range", false, true
 	}
 	if legend != "" {
 		model["legendFormat"] = legend
