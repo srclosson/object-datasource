@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"regexp"
 	"fmt"
 	"strings"
@@ -85,8 +86,10 @@ func intervalFor(q backend.DataQuery) string {
 	if d <= 0 {
 		d = time.Minute
 	}
-	if d < 30*time.Second {
-		d = 30 * time.Second
+	// Spans arrive in bursts: a window under 5m makes rates spiky and gappy,
+	// so the window is at least 5m whatever the step (it only smooths).
+	if d < 5*time.Minute {
+		d = 5 * time.Minute
 	}
 	return durationStr(d)
 }
@@ -154,6 +157,52 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			Vis:         data.VisTypeNodeGraph,
 		}
 		meta = models.Metadata{DisplayName: "service graph", Unit: "reqps"}
+	case oq.Verb == "logs":
+		if dialect != "loki" {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("logs has no %q recipe (it reads Loki)", dialect)
+		}
+		sel, err := logSelector(oq)
+		if err != nil {
+			return nil, SignalType{}, models.Metadata{}, err
+		}
+		limit := 500
+		if v, perr := strconv.Atoi(first(oq.Params["limit"], "")); perr == nil && v > 0 {
+			limit = min(v, 5000)
+		}
+		model = map[string]any{
+			"datasource":    oq.Target,
+			"refId":         "A",
+			"expr":          sel,
+			"queryType":     "range",
+			"maxLines":      limit,
+			"direction":     "backward",
+			"intervalMs":    q.Interval.Milliseconds(),
+			"maxDataPoints": q.MaxDataPoints,
+		}
+		sig = SignalType{Signals: []string{"logs"}, GrafanaType: data.FrameTypeLogLines, Vis: data.VisTypeLogs}
+		return model, sig, models.Metadata{DisplayName: "logs"}, nil
+	case oq.Verb == "aggregate" && metricParam == "log.volume":
+		if dialect != "loki" {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("log.volume has no %q recipe (it reads Loki)", dialect)
+		}
+		by := first(oq.Params["by"], "log.level")
+		if !canonicalKey.MatchString(by) {
+			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: %q is not a canonical key", by)
+		}
+		sel, err := logSelector(oq)
+		if err != nil {
+			return nil, SignalType{}, models.Metadata{}, err
+		}
+		// Series: lines per step. Instant (facet counts): lines over the range.
+		window := rangeFor(q)
+		if series {
+			window = durationStr(max(q.Interval, time.Minute))
+		}
+		label := lokiLogLabel(by)
+		expr = fmt.Sprintf("sum by (%s) (count_over_time(%s [%s]))", label, sel, window)
+		legend = "{{" + label + "}}"
+		meta = models.Metadata{DisplayName: "log lines", Unit: "short"}
+		sig = SignalType{Signals: []string{"logs"}, DerivedFrom: []string{"logs->metrics"}, GrafanaType: data.FrameTypeTimeSeriesLong, Vis: data.VisTypeGraph}
 	case oq.Verb == "aggregate":
 		if dialect != "promql" {
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate has no %q recipe yet", dialect)
@@ -223,7 +272,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		}
 	default:
 		return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
-			"unknown verb %q (known: services, dependencyGraph, aggregate)", oq.Verb)
+			"unknown verb %q (known: services, dependencyGraph, aggregate, logs)", oq.Verb)
 	}
 
 	model = map[string]any{
@@ -272,4 +321,93 @@ func first(v models.VarValue, fallback string) string {
 		return fallback
 	}
 	return v[0]
+}
+
+// canonicalKey guards a canonical attribute key used as a grouping (dots allowed).
+var canonicalKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*$`)
+
+// lokiLogLabels maps canonical log attributes onto this fleet's Loki labels:
+// the collector's stream labels, and Loki's own detected_level.
+var lokiLogLabels = map[string]string{
+	"service.name":       "service_name",
+	"log.level":          "detected_level",
+	"k8s.namespace.name": "namespace",
+	"k8s.pod.name":       "pod",
+	"k8s.container.name": "container",
+	"log.iostream":       "stream",
+}
+
+func lokiLogLabel(key string) string {
+	if l, ok := lokiLogLabels[key]; ok {
+		return l
+	}
+	return dialectLabel(key)
+}
+
+// logSelector compiles the logs verbs' filters into one LogQL query:
+// service.name selects the stream, every other key is a label filter after
+// it (so it matches stream labels and structured metadata like
+// detected_level alike), several = values of one key OR together, and the
+// search parameter is a case-insensitive substring match on the line.
+func logSelector(oq models.ObjectQuery) (string, error) {
+	type group struct {
+		key, op string
+		values  []string
+	}
+	var groups []*group
+	idx := map[string]*group{}
+	for _, f := range oq.Filters {
+		k := f.Key + "\x00" + f.Op
+		if g, ok := idx[k]; ok && (f.Op == "=" || f.Op == "!=") {
+			g.values = append(g.values, f.Value)
+			continue
+		}
+		g := &group{key: f.Key, op: f.Op, values: []string{f.Value}}
+		idx[k] = g
+		groups = append(groups, g)
+	}
+	var stream, pipeline []string
+	for _, g := range groups {
+		label := lokiLogLabel(g.key)
+		var m string
+		switch g.op {
+		case "=", "!=":
+			if len(g.values) == 1 {
+				m = label + g.op + `"` + escapeLiteral(g.values[0]) + `"`
+			} else {
+				quoted := make([]string, len(g.values))
+				for i, v := range g.values {
+					quoted[i] = regexp.QuoteMeta(v)
+				}
+				op := "=~"
+				if g.op == "!=" {
+					op = "!~"
+				}
+				m = label + op + `"` + escapeLiteral("^("+strings.Join(quoted, "|")+")$") + `"`
+			}
+		case "=~", "!~":
+			if _, err := regexp.Compile(g.values[0]); err != nil {
+				return "", fmt.Errorf("filter %s: value is not a valid regex: %w", g.key, err)
+			}
+			m = label + g.op + `"` + escapeLiteral(g.values[0]) + `"`
+		default:
+			return "", fmt.Errorf("filter %s: unsupported operator %q", g.key, g.op)
+		}
+		if g.key == "service.name" && g.op == "=" && len(g.values) == 1 {
+			stream = append(stream, m)
+		} else {
+			pipeline = append(pipeline, m)
+		}
+	}
+	if len(stream) == 0 {
+		return "", fmt.Errorf("logs verbs need one service.name = filter (the stream selector)")
+	}
+	sel := "{" + strings.Join(stream, ", ") + "}"
+	for _, p := range pipeline {
+		sel += " | " + p
+	}
+	if search := first(oq.Params["search"], ""); search != "" {
+		sel += ` |~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(search)) + `"`
+	}
+	return sel, nil
 }

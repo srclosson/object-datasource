@@ -216,3 +216,57 @@ func TestAggregateRejectsNonLabelBy(t *testing.T) {
 		t.Errorf("by must be a label list")
 	}
 }
+
+func TestLogsVerbBuildsLogQL(t *testing.T) {
+	model, sig, _, err := verbQuery("logs", "loki", "loki",
+		map[string]models.VarValue{"search": {`a.b"c`}, "limit": {"9999"}},
+		[]models.Filter{
+			{Key: "service.name", Op: "=", Value: "harbor"},
+			{Key: "log.level", Op: "=", Value: "error"},
+			{Key: "log.level", Op: "=", Value: "warn"},
+			{Key: "k8s.pod.name", Op: "!=", Value: "p-1"},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{service_name="harbor"} | detected_level=~"^(error|warn)$" | pod!="p-1" |~ "(?i)a\\.b\"c"`
+	if model["expr"] != want {
+		t.Errorf("logs expr:\n got %s\nwant %s", model["expr"], want)
+	}
+	if model["maxLines"] != 5000 || model["direction"] != "backward" || model["queryType"] != "range" {
+		t.Errorf("logs model: %v", model)
+	}
+	if sig.Vis != "logs" {
+		t.Errorf("logs vis: %v", sig.Vis)
+	}
+	if _, _, _, err := verbQuery("logs", "loki", "loki", nil, nil); err == nil {
+		t.Errorf("logs without a service should fail")
+	}
+	if _, _, _, err := verbQuery("logs", "metrics", "prometheus", nil, []models.Filter{{Key: "service.name", Op: "=", Value: "x"}}); err == nil {
+		t.Errorf("logs reads Loki only")
+	}
+}
+
+func TestLogVolumeSeriesAndFacetCounts(t *testing.T) {
+	svc := []models.Filter{{Key: "service.name", Op: "=", Value: "harbor"}}
+	model, _, _, err := verbQuery("aggregate", "loki", "loki",
+		map[string]models.VarValue{"metric": {"log.volume"}, "shape": {"series"}}, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model["expr"] != `sum by (detected_level) (count_over_time({service_name="harbor"} [1m0s]))` || model["queryType"] != "range" {
+		t.Errorf("volume series: %v %v", model["expr"], model["queryType"])
+	}
+	facet, _, _, err := verbQuery("aggregate", "loki", "loki",
+		map[string]models.VarValue{"metric": {"log.volume"}, "by": {"k8s.namespace.name"}}, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facet["expr"] != `sum by (namespace) (count_over_time({service_name="harbor"} [1h0m0s]))` || facet["instant"] != true {
+		t.Errorf("facet counts: %v", facet["expr"])
+	}
+	if _, _, _, err := verbQuery("aggregate", "loki", "loki",
+		map[string]models.VarValue{"metric": {"log.volume"}, "by": {"x) or ("}}, svc); err == nil {
+		t.Errorf("by must be a canonical key")
+	}
+}
