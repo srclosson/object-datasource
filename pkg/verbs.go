@@ -330,7 +330,7 @@ var canonicalKey = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*$`)
 // the collector's stream labels, and Loki's own detected_level.
 var lokiLogLabels = map[string]string{
 	"service.name":       "service_name",
-	"log.level":          "detected_level",
+	"log.level":          "log_level", // derived by levelPipeline
 	"k8s.namespace.name": "namespace",
 	"k8s.pod.name":       "pod",
 	"k8s.container.name": "container",
@@ -343,6 +343,16 @@ func lokiLogLabel(key string) string {
 	}
 	return dialectLabel(key)
 }
+
+// levelPipeline derives one canonical level per line as label log_level:
+// Loki's detected_level where it found one, else the JSON "level" field,
+// with pino's numeric levels (10…60) named. Non-JSON lines keep their line
+// (the parser's error labels are dropped) and fall back to "unknown".
+const levelPipeline = ` | json lvl="level" | drop __error__, __error_details__ | label_format log_level=` +
+	"`" + `{{ if and .detected_level (ne .detected_level "unknown") }}{{ .detected_level }}` +
+	`{{ else if eq .lvl "10" }}trace{{ else if eq .lvl "20" }}debug{{ else if eq .lvl "30" }}info` +
+	`{{ else if eq .lvl "40" }}warn{{ else if eq .lvl "50" }}error{{ else if eq .lvl "60" }}fatal` +
+	`{{ else if .lvl }}{{ ToLower .lvl }}{{ else }}unknown{{ end }}` + "`"
 
 // logSelector compiles the logs verbs' filters into one LogQL query:
 // service.name selects the stream, every other key is a label filter after
@@ -402,7 +412,7 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 	if len(stream) == 0 {
 		return "", fmt.Errorf("logs verbs need one service.name = filter (the stream selector)")
 	}
-	sel := "{" + strings.Join(stream, ", ") + "}"
+	sel := "{" + strings.Join(stream, ", ") + "}" + levelPipeline
 	for _, p := range pipeline {
 		sel += " | " + p
 	}

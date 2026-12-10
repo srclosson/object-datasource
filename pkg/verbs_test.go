@@ -229,7 +229,7 @@ func TestLogsVerbBuildsLogQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{service_name="harbor"} | detected_level=~"^(error|warn)$" | pod!="p-1" |~ "(?i)a\\.b\"c"`
+	want := `{service_name="harbor"}` + levelPipeline + ` | log_level=~"^(error|warn)$" | pod!="p-1" |~ "(?i)a\\.b\"c"`
 	if model["expr"] != want {
 		t.Errorf("logs expr:\n got %s\nwant %s", model["expr"], want)
 	}
@@ -254,7 +254,7 @@ func TestLogVolumeSeriesAndFacetCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if model["expr"] != `sum by (detected_level) (count_over_time({service_name="harbor"} [1m0s]))` || model["queryType"] != "range" {
+	if model["expr"] != `sum by (log_level) (count_over_time({service_name="harbor"}`+levelPipeline+` [1m0s]))` || model["queryType"] != "range" {
 		t.Errorf("volume series: %v %v", model["expr"], model["queryType"])
 	}
 	facet, _, _, err := verbQuery("aggregate", "loki", "loki",
@@ -262,11 +262,19 @@ func TestLogVolumeSeriesAndFacetCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if facet["expr"] != `sum by (namespace) (count_over_time({service_name="harbor"} [1h0m0s]))` || facet["instant"] != true {
+	if facet["expr"] != `sum by (namespace) (count_over_time({service_name="harbor"}`+levelPipeline+` [1h0m0s]))` || facet["instant"] != true {
 		t.Errorf("facet counts: %v", facet["expr"])
 	}
 	if _, _, _, err := verbQuery("aggregate", "loki", "loki",
 		map[string]models.VarValue{"metric": {"log.volume"}, "by": {"x) or ("}}, svc); err == nil {
 		t.Errorf("by must be a canonical key")
+	}
+}
+
+func TestLevelPipelineNamesPinoLevels(t *testing.T) {
+	for _, want := range []string{`json lvl="level"`, `drop __error__, __error_details__`, `eq .lvl "30" }}info`, `eq .lvl "50" }}error`, `ne .detected_level "unknown"`} {
+		if !strings.Contains(levelPipeline, want) {
+			t.Errorf("level pipeline lacks %s", want)
+		}
 	}
 }
