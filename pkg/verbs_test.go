@@ -15,7 +15,7 @@ func verbQuery(verb string, uid, dsType string, params map[string]models.VarValu
 		TimeRange: backend.TimeRange{From: time.Now().Add(-time.Hour), To: time.Now()},
 		Interval:  time.Minute,
 	}
-	return synthesizeVerb(oq, q)
+	return synthesizeVerb(oq, q, nil)
 }
 
 func TestSynthesizeServicesPromQL(t *testing.T) {
@@ -116,5 +116,26 @@ func TestSynthesizeFiltersCompileIntoSelector(t *testing.T) {
 	expr, _ := model["expr"].(string)
 	if !strings.Contains(expr, "deployment_environment=\"prod\"") {
 		t.Errorf("canonical filter not compiled into the selector: %s", expr)
+	}
+}
+
+// Verb filters compile with the fleet's statusMapping, exactly like link
+// filters: without it status.code=error falls back to the built-in
+// span_status matcher, which matches nothing on a status_code-enum fleet.
+func TestVerbFiltersUseStatusMapping(t *testing.T) {
+	oq := models.ObjectQuery{
+		Verb:    "aggregate",
+		Target:  models.DataSourceRef{UID: "metrics", Type: "prometheus"},
+		Params:  map[string]models.VarValue{"metric": {"service.call.rate"}},
+		Filters: []models.Filter{{Key: "status.code", Op: "=", Value: "error"}},
+	}
+	q := backend.DataQuery{TimeRange: backend.TimeRange{From: time.Now().Add(-time.Hour), To: time.Now()}, Interval: time.Minute}
+	overrides := map[string]map[string]string{"promql": {"error": `status_code="STATUS_CODE_ERROR"`}}
+	model, _, _, err := synthesizeVerb(oq, q, overrides)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+	if expr, _ := model["expr"].(string); !strings.Contains(expr, `status_code="STATUS_CODE_ERROR"`) {
+		t.Errorf("verb ignored the fleet status mapping: %s", expr)
 	}
 }

@@ -100,8 +100,9 @@ func param1(oq models.ObjectQuery, key string) (string, error) {
 // synthesizeVerb builds one verb call: the target's query model plus the
 // result's data type. The model is what /api/ds/query receives, with the
 // fields Grafana owns (datasource, refId, interval, maxDataPoints) applied.
-// Metadata decorates the result without any link.
-func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[string]any, sig SignalType, meta models.Metadata, err error) {
+// Metadata decorates the result without any link. statusMapping is the
+// datasource's fleet override, so verb filters compile like link filters.
+func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping map[string]map[string]string) (model map[string]any, sig SignalType, meta models.Metadata, err error) {
 	dialect, err := verbDialectOf(oq.Target.Type)
 	if err != nil {
 		return nil, SignalType{}, models.Metadata{}, err
@@ -114,10 +115,10 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[strin
 		switch dialect {
 		case "promql":
 			expr = fmt.Sprintf("count by (service_name) (count_over_time(%s{%s}[%s]))",
-				spanMetricsCalls, selector(oq, dialect), rangeFor(q))
+				spanMetricsCalls, selector(oq, dialect, statusMapping), rangeFor(q))
 		case "loki":
 			expr = fmt.Sprintf("sum by (service_name) (count_over_time({service_name=~\".+\"}%s[%s]))",
-				selector(oq, dialect), rangeFor(q))
+				selector(oq, dialect, statusMapping), rangeFor(q))
 		}
 		sig = SignalType{
 			Signals: []string{"metrics"},
@@ -135,7 +136,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[strin
 			"label_replace(label_replace(sum by (client, server) (rate(%s{%s}[%s]))"+
 				", \"source\", \"$1\", \"client\", \"(.*)\")"+
 				", \"destination\", \"$1\", \"server\", \"(.*)\")",
-			serviceGraph, selector(oq, dialect), intervalFor(q))
+			serviceGraph, selector(oq, dialect, statusMapping), intervalFor(q))
 		sig = SignalType{
 			Signals: []string{"traces"},
 			DerivedFrom: []string{"traces->metrics"},
@@ -156,7 +157,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[strin
 		switch metricParam {
 		case "service.call.rate":
 			expr = fmt.Sprintf("sum by (%s) (rate(%s{%s}[%s]))", by, spanMetricsCalls,
-				selector(oq, dialect), intervalFor(q))
+				selector(oq, dialect, statusMapping), intervalFor(q))
 			meta = models.Metadata{DisplayName: "call rate", Unit: "reqps"}
 		case "service.p95.latency":
 			expr = fmt.Sprintf(
@@ -198,13 +199,13 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery) (model map[strin
 // fragment, reusing the filter layer's compiler — verbs and links share
 // models.Filter, so they share the contract too. An empty filter list
 // yields an empty fragment (used as {...} verbatim in recipes).
-func selector(oq models.ObjectQuery, dialect string) string {
+func selector(oq models.ObjectQuery, dialect string, statusMapping map[string]map[string]string) string {
 	if len(oq.Filters) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(oq.Filters))
 	for _, f := range oq.Filters {
-		m, _, err := compileFilter(dialect, f, nil)
+		m, _, err := compileFilter(dialect, f, statusMapping)
 		if err != nil {
 			continue // verbs degrade quietly per the filter layer's rule
 		}

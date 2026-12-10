@@ -179,7 +179,7 @@ func (d *Datasource) verbQuery(ctx context.Context, orgID int64, oq models.Objec
 	if oq.Target.UID == "" {
 		return backend.ErrDataResponse(backend.StatusBadRequest, "a verb query needs a target datasource")
 	}
-	model, sig, md, err := synthesizeVerb(oq, q)
+	model, sig, md, err := synthesizeVerb(oq, q, d.settings.StatusMapping)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
