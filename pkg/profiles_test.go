@@ -12,24 +12,30 @@ import (
 
 func TestProfileSelector(t *testing.T) {
 	f := func(k, v string) models.Filter { return models.Filter{Key: k, Op: "=", Value: v} }
+	all := map[string]bool{"namespace": true, "span_name": true}
 	cases := []struct {
 		name    string
 		in      []models.Filter
+		present map[string]bool
 		sel     string
 		ignored []string
 	}{
-		{"service only", []models.Filter{f("service.name", "cart")}, `{service_name="cart"}`, []string{}},
-		{"with namespace", []models.Filter{f("service.name", "cart"), f("k8s.namespace.name", "shop")}, `{service_name="cart",namespace="shop"}`, []string{}},
-		{"unsupported keys reported", []models.Filter{f("service.name", "cart"), f("status.code", "error"), f("http.route", "/x")}, `{service_name="cart"}`, []string{"status.code", "http.route"}},
-		{"span name", []models.Filter{f("service.name", "cart"), f("span.name", "GET /x")}, `{service_name="cart",span_name="GET /x"}`, []string{}},
+		{"service only", []models.Filter{f("service.name", "cart")}, all, `{service_name="cart"}`, []string{}},
+		{"with namespace", []models.Filter{f("service.name", "cart"), f("k8s.namespace.name", "shop")}, all, `{service_name="cart",namespace="shop"}`, []string{}},
+		{"unsupported keys reported", []models.Filter{f("service.name", "cart"), f("status.code", "error"), f("http.route", "/x")}, all, `{service_name="cart"}`, []string{"status.code", "http.route"}},
+		{"span name", []models.Filter{f("service.name", "cart"), f("span.name", "GET /x")}, all, `{service_name="cart",span_name="GET /x"}`, []string{}},
+		// Labels the service's profiles don't carry are reported, never
+		// compiled: a selector on a missing label matches nothing.
+		{"no namespace label", []models.Filter{f("service.name", "cart"), f("k8s.namespace.name", "shop")}, map[string]bool{}, `{service_name="cart"}`, []string{"k8s.namespace.name"}},
+		{"no span profiles", []models.Filter{f("service.name", "cart"), f("span.name", "GET /x")}, map[string]bool{"namespace": true}, `{service_name="cart"}`, []string{"span.name"}},
 	}
 	for _, c := range cases {
-		sel, ignored, err := profileSelector(c.in)
+		sel, ignored, err := profileSelector(c.in, c.present)
 		if err != nil || sel != c.sel || !reflect.DeepEqual(ignored, c.ignored) {
 			t.Errorf("%s: profileSelector = %q, %v, %v; want %q, %v", c.name, sel, ignored, err, c.sel, c.ignored)
 		}
 	}
-	if _, _, err := profileSelector([]models.Filter{f("k8s.namespace.name", "shop")}); err == nil {
+	if _, _, err := profileSelector([]models.Filter{f("k8s.namespace.name", "shop")}, all); err == nil {
 		t.Error("profileSelector without service.name: want an error")
 	}
 }

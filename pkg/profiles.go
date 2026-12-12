@@ -26,8 +26,10 @@ var pyroscopeLabels = map[string]string{
 }
 
 // profileSelector compiles canonical filters into a Pyroscope label
-// selector, service_name first. It returns the keys it could not compile.
-func profileSelector(filters []models.Filter) (string, []string, error) {
+// selector, service_name first. A label other than service_name compiles
+// only when the service's profiles carry it (present); otherwise, like a key
+// with no Pyroscope label, it comes back among the keys not applied.
+func profileSelector(filters []models.Filter, present map[string]bool) (string, []string, error) {
 	var svc string
 	parts := []string{}
 	ignored := []string{}
@@ -38,7 +40,7 @@ func profileSelector(filters []models.Filter) (string, []string, error) {
 		default:
 			ok = false
 		}
-		if !ok {
+		if !ok || (label != "service_name" && !present[label]) {
 			ignored = append(ignored, f.Key)
 			continue
 		}
@@ -74,11 +76,11 @@ func profileTypesFrame(available []string) *data.Frame {
 	return data.NewFrame("profileTypes", data.NewField("type", nil, types), data.NewField("label", nil, labels))
 }
 
-// profileTypeIDs asks the Pyroscope datasource which profile type ids the
-// selector has data for in the range.
-func (d *Datasource) profileTypeIDs(ctx context.Context, orgID int64, target models.DataSourceRef, selector string, tr backend.TimeRange) ([]string, error) {
+// labelValues asks the Pyroscope datasource for one label's values among
+// the series the selector matches in the range.
+func (d *Datasource) labelValues(ctx context.Context, orgID int64, target models.DataSourceRef, label, selector string, tr backend.TimeRange) ([]string, error) {
 	q := url.Values{}
-	q.Set("label", "__profile_type__")
+	q.Set("label", label)
 	q.Set("query", selector)
 	q.Set("start", strconv.FormatInt(tr.From.UnixMilli(), 10))
 	q.Set("end", strconv.FormatInt(tr.To.UnixMilli(), 10))
@@ -92,7 +94,7 @@ func (d *Datasource) profileTypeIDs(ctx context.Context, orgID int64, target mod
 			Names []string `json:"names"`
 		}
 		if err2 := json.Unmarshal(raw, &wrapped); err2 != nil {
-			return nil, fmt.Errorf("can't read the profile types Pyroscope returned: %w", err)
+			return nil, fmt.Errorf("can't read the %s values Pyroscope returned: %w", label, err)
 		}
 		ids = wrapped.Names
 	}
@@ -140,11 +142,29 @@ func (d *Datasource) profileQuery(ctx context.Context, orgID int64, oq models.Ob
 		return backend.ErrDataResponse(backend.StatusBadRequest,
 			fmt.Sprintf("%s reads Pyroscope; datasource type %q has no profile recipe", oq.Verb, oq.Target.Type))
 	}
-	selector, ignored, err := profileSelector(oq.Filters)
+	service, _, err := profileSelector(oq.Filters, nil)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
-	ids, err := d.profileTypeIDs(ctx, orgID, oq.Target, selector, q.TimeRange)
+	// Which optional labels this service's profiles carry: namespace only
+	// with k8s discovery, span_name only with span profiles.
+	present := map[string]bool{}
+	for _, f := range oq.Filters {
+		label, ok := pyroscopeLabels[f.Key]
+		if !ok || label == "service_name" || present[label] {
+			continue
+		}
+		values, err := d.labelValues(ctx, orgID, oq.Target, label, service, q.TimeRange)
+		if err != nil {
+			return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
+		}
+		present[label] = len(values) > 0
+	}
+	selector, ignored, err := profileSelector(oq.Filters, present)
+	if err != nil {
+		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+	}
+	ids, err := d.labelValues(ctx, orgID, oq.Target, "__profile_type__", selector, q.TimeRange)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
 	}
