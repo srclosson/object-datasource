@@ -2,8 +2,11 @@ package main
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/srclosson/object-datasource/pkg/models"
 )
 
@@ -47,5 +50,40 @@ func TestProfileTypesFrame(t *testing.T) {
 	want := [][2]string{{"cpu", "CPU"}, {"alloc_space", "Allocated memory"}}
 	if !reflect.DeepEqual(got, want) || fr.Fields[0].Name != "type" || fr.Fields[1].Name != "label" {
 		t.Errorf("profileTypesFrame = %v (fields %s,%s); want %v (type,label)", got, fr.Fields[0].Name, fr.Fields[1].Name, want)
+	}
+}
+
+func TestProfileModel(t *testing.T) {
+	cpu := "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
+	target := models.DataSourceRef{UID: "pyro", Type: "grafana-pyroscope-datasource"}
+	oq := models.ObjectQuery{Verb: "profile", Target: target, Params: map[string]models.VarValue{"type": {"cpu"}}}
+	q := backend.DataQuery{Interval: 15 * time.Second, MaxDataPoints: 300}
+	m := profileModel(oq, q, cpu, `{service_name="cart"}`)
+	want := map[string]any{
+		"datasource": target, "refId": "A", "queryType": "both", "profileTypeId": cpu,
+		"labelSelector": `{service_name="cart"}`, "groupBy": []string{}, "maxNodes": 16384,
+		"intervalMs": int64(15000), "maxDataPoints": int64(300),
+	}
+	if !reflect.DeepEqual(m, want) {
+		t.Errorf("profileModel = %#v; want %#v", m, want)
+	}
+	oq.Params["spans"] = models.VarValue{"a", "b"}
+	if got := profileModel(oq, q, cpu, `{service_name="cart"}`)["spanSelector"]; !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Errorf("spanSelector = %#v; want [a b]", got)
+	}
+}
+
+func TestProfileTypeIDFor(t *testing.T) {
+	cpu := "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
+	oq := models.ObjectQuery{Verb: "profile", Params: map[string]models.VarValue{"type": {"cpu"}}}
+	if id, err := profileTypeIDFor(oq, []string{cpu}); err != nil || id != cpu {
+		t.Errorf("profileTypeIDFor = %q, %v; want %q", id, err, cpu)
+	}
+	if _, err := profileTypeIDFor(oq, []string{"memory:alloc_space:bytes:space:bytes"}); err == nil || err.Error() != `this service has no "cpu" profile in the window` {
+		t.Errorf("unknown type: err = %v", err)
+	}
+	oq.Params = nil
+	if _, err := profileTypeIDFor(oq, []string{cpu}); err == nil || !strings.Contains(err.Error(), "type") {
+		t.Errorf("missing type: err = %v; want one naming the type param", err)
 	}
 }

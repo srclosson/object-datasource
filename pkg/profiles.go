@@ -99,8 +99,43 @@ func (d *Datasource) profileTypeIDs(ctx context.Context, orgID int64, target mod
 	return ids, nil
 }
 
+// profileTypeIDFor resolves the profile verb's canonical type param to
+// the available Pyroscope id.
+func profileTypeIDFor(oq models.ObjectQuery, available []string) (string, error) {
+	canonical, err := param1(oq, "type")
+	if err != nil {
+		return "", err
+	}
+	id, ok := pickProfileTypeID(canonical, available)
+	if !ok {
+		return "", fmt.Errorf("this service has no %q profile in the window", canonical)
+	}
+	return id, nil
+}
+
+// profileModel is the Pyroscope datasource query for one profile: its
+// flame graph and its series over the window ("both"). Span ids, when
+// given, narrow it to those spans' samples (span profiles).
+func profileModel(oq models.ObjectQuery, q backend.DataQuery, typeID, selector string) map[string]any {
+	m := map[string]any{
+		"datasource":    oq.Target,
+		"refId":         "A",
+		"queryType":     "both",
+		"profileTypeId": typeID,
+		"labelSelector": selector,
+		"groupBy":       []string{},
+		"maxNodes":      16384,
+		"intervalMs":    q.Interval.Milliseconds(),
+		"maxDataPoints": q.MaxDataPoints,
+	}
+	if spans := oq.Params["spans"]; len(spans) > 0 {
+		m["spanSelector"] = []string(spans)
+	}
+	return m
+}
+
 // profileQuery answers the profile verbs.
-func (d *Datasource) profileQuery(ctx context.Context, orgID int64, oq models.ObjectQuery, q backend.DataQuery) backend.DataResponse {
+func (d *Datasource) profileQuery(ctx context.Context, orgID int64, oq models.ObjectQuery, q backend.DataQuery, fromAlert bool) backend.DataResponse {
 	if !pyroscopeDialects[oq.Target.Type] {
 		return backend.ErrDataResponse(backend.StatusBadRequest,
 			fmt.Sprintf("%s reads Pyroscope; datasource type %q has no profile recipe", oq.Verb, oq.Target.Type))
@@ -117,6 +152,23 @@ func (d *Datasource) profileQuery(ctx context.Context, orgID int64, oq models.Ob
 	switch oq.Verb {
 	case "profileTypes":
 		frames = data.Frames{profileTypesFrame(ids)}
+	case "profile":
+		typeID, err := profileTypeIDFor(oq, ids)
+		if err != nil {
+			return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+		}
+		model := profileModel(oq, q, typeID, selector)
+		res, err := d.cache.query(ctx, orgID, model, q.TimeRange, d.settings.CacheTTL(models.Metadata{}), fromAlert,
+			func(tr backend.TimeRange) (backend.DataResponse, error) {
+				return d.grafana.query(ctx, orgID, model, tr, fromAlert)
+			})
+		if err != nil {
+			return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
+		}
+		if res.Error != nil {
+			return res
+		}
+		frames = res.Frames
 	default:
 		return backend.ErrDataResponse(backend.StatusBadRequest, fmt.Sprintf("unknown profile verb %q", oq.Verb))
 	}
