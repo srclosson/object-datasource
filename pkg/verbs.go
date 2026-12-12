@@ -65,9 +65,11 @@ func verbDialectOf(dsType string) (string, error) {
 		return "promql", nil
 	case lokiDialects[dsType]:
 		return "loki", nil
+	case pyroscopeDialects[dsType]:
+		return "pyroscope", nil
 	default:
 		return "", fmt.Errorf(
-			"the verb layer has no dialect for datasource type %q yet (known: prometheus, loki)",
+			"the verb layer has no dialect for datasource type %q yet (known: prometheus, loki, pyroscope)",
 			dsType)
 	}
 }
