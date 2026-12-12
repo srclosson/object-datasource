@@ -54,6 +54,7 @@ The full UI of every drilldown we have fits a small, fixed set:
 | `spans(service|trace, range, filters)` | what happened | trace/log frames |
 | `dependencyGraph(range, filters)` | who talks to whom | edge frames: source, destination, callCount, errorRate |
 | `aggregate(metric, group, range, filters)` | how much / how fast | timeseries/stat frames |
+| `profileTypes(range, filters)` | which profiles a service sends | table: `type` (canonical: `cpu`, `alloc_space`, `alloc_objects`, `inuse_space`, `inuse_objects`, `goroutines`, `mutex`, `block`), `label` |
 
 Verbs carry **canonical parameters only**: semconv keys, semantic time
 ranges, canonical filters (the existing `models.Filter` type — same wire

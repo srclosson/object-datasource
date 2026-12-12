@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -113,6 +114,23 @@ func (g grafanaAPI) query(ctx context.Context, orgID int64, model map[string]any
 }
 
 // apiError turns an unsuccessful API response into an error, using Grafana's message when there is one
+// resource GETs one of a datasource's resources (e.g. Pyroscope's
+// labelValues) through Grafana.
+func (g grafanaAPI) resource(ctx context.Context, orgID int64, dsUID, path string, query url.Values) ([]byte, error) {
+	p := "/api/datasources/uid/" + url.PathEscape(dsUID) + "/resources/" + path
+	if len(query) > 0 {
+		p += "?" + query.Encode()
+	}
+	status, raw, err := g.do(ctx, orgID, http.MethodGet, p, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status/100 != 2 {
+		return nil, apiError(status, raw)
+	}
+	return raw, nil
+}
+
 func apiError(status int, raw []byte) error {
 	var msg struct {
 		Message string `json:"message"`
