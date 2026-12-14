@@ -30,6 +30,7 @@ import (
 //     PreferredVisualization, and Custom{otel_signal, verb}.
 
 const (
+	targetInfo          = "target_info"
 	spanMetricsCalls    = "traces_span_metrics_calls_total"
 	spanMetricsDuration = "traces_span_metrics_duration_milliseconds_bucket"
 	serviceGraph        = "traces_service_graph_request_total"
@@ -39,6 +40,12 @@ const (
 
 // labelList guards a caller-supplied `by`: label names only, comma-separated,
 // so the parameter can never smuggle PromQL into a recipe.
+// serviceResourceLabels are the target_info labels service.resource groups by.
+var serviceResourceLabels = []string{
+	"cluster", "k8s_namespace_name", "k8s_kind", "k8s_owner_name", "k8s_deployment_name",
+	"k8s_statefulset_name", "k8s_daemonset_name", "k8s_pod_name", "service_version", "deployment_environment",
+}
+
 var labelList = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(,[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 
 // Data typing of a verb result: which OTel signal the frames belong to and
@@ -241,6 +248,15 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 				spanMetricsDuration, selector(oq, dialect, statusMapping), rangeFor(q))
 			meta = models.Metadata{DisplayName: "spans per duration bucket", Unit: "short"}
 			by, series = "le", false
+		case "service.resource":
+			// Where the service runs: one row per resource-attribute label
+			// set on target_info, value = series count. Always instant;
+			// absent labels come back empty.
+			expr = fmt.Sprintf("count by (%s) (last_over_time(%s{%s}[%s]))",
+				strings.Join(serviceResourceLabels, ", "), targetInfo,
+				selector(oq, dialect, statusMapping), rangeFor(q))
+			meta = models.Metadata{DisplayName: "service resources", Unit: "short"}
+			by, series = strings.Join(serviceResourceLabels, ","), false
 		case "dependency.call.rate", "dependency.error.rate", "dependency.p95.latency":
 			if source == "" {
 				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("%s needs a %q parameter", metricParam, "source")
@@ -263,7 +279,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		default:
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
 				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency, "+
-					"service.latency.histogram, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
+					"service.latency.histogram, service.resource, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
 		}
 		legend = "{{" + strings.ReplaceAll(by, ",", "}} {{") + "}}"
 		sig = SignalType{

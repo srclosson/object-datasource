@@ -45,6 +45,7 @@ export const VERBS: Verb[] = ['services', 'dependencyGraph', 'aggregate'];
 export const VERB_METRICS = [
   { value: 'service.call.rate', label: 'Call rate per service (req/s)' },
   { value: 'service.p95.latency', label: 'p95 latency per service (ms)' },
+  { value: 'service.resource', label: 'Where the service runs (target_info series per resource label set)' },
 ];
 
 /**
