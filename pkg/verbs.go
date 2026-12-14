@@ -139,6 +139,16 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		return nil, SignalType{}, models.Metadata{}, err
 	}
 	var expr, legend string
+	// The recipes read the compiled filters through filterSel; the first
+	// compile failure is kept and fails the whole verb (checked below).
+	var selErr error
+	filterSel := func() string {
+		frag, e := selector(oq, dialect, statusMapping)
+		if e != nil && selErr == nil {
+			selErr = e
+		}
+		return frag
+	}
 	metricParam, metricErr := param1(oq, "metric")
 	// shape=series asks for a range query (one point per step) instead of
 	// one instant value: sparklines and panels read the same recipe.
@@ -149,10 +159,10 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		switch dialect {
 		case "promql":
 			expr = fmt.Sprintf("count by (service_name) (count_over_time(%s{%s}[%s]))",
-				spanMetricsCalls, selector(oq, dialect, statusMapping), rangeFor(q))
+				spanMetricsCalls, filterSel(), rangeFor(q))
 		case "loki":
 			expr = fmt.Sprintf("sum by (service_name) (count_over_time({service_name=~\".+\"}%s[%s]))",
-				selector(oq, dialect, statusMapping), rangeFor(q))
+				filterSel(), rangeFor(q))
 		}
 		sig = SignalType{
 			Signals: []string{"metrics"},
@@ -170,7 +180,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			"label_replace(label_replace(sum by (client, server) (rate(%s{%s}[%s]))"+
 				", \"source\", \"$1\", \"client\", \"(.*)\")"+
 				", \"destination\", \"$1\", \"server\", \"(.*)\")",
-			serviceGraph, selector(oq, dialect, statusMapping), intervalFor(q))
+			serviceGraph, filterSel(), intervalFor(q))
 		sig = SignalType{
 			Signals: []string{"traces"},
 			DerivedFrom: []string{"traces->metrics"},
@@ -246,18 +256,18 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		switch metricParam {
 		case "service.call.rate":
 			expr = fmt.Sprintf("sum by (%s) (rate(%s{%s}[%s]))", by, spanMetricsCalls,
-				selector(oq, dialect, statusMapping), intervalFor(q))
+				filterSel(), intervalFor(q))
 			meta = models.Metadata{DisplayName: "call rate", Unit: "reqps"}
 		case "service.p95.latency":
 			expr = fmt.Sprintf(
 				"histogram_quantile(0.95, sum by (le, %s) (rate(%s{%s}[%s])))",
-				by, spanMetricsDuration, selector(oq, dialect, statusMapping), intervalFor(q))
+				by, spanMetricsDuration, filterSel(), intervalFor(q))
 			meta = models.Metadata{DisplayName: "p95 latency", Unit: "ms"}
 		case "service.latency.histogram":
 			// Span counts per duration bucket over the whole range; always
 			// one instant answer (buckets are cumulative, the caller diffs).
 			expr = fmt.Sprintf("sum by (le) (increase(%s{%s}[%s]))",
-				spanMetricsDuration, selector(oq, dialect, statusMapping), rangeFor(q))
+				spanMetricsDuration, filterSel(), rangeFor(q))
 			meta = models.Metadata{DisplayName: "spans per duration bucket", Unit: "short"}
 			by, series = "le", false
 		case "service.resource":
@@ -266,25 +276,25 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			// absent labels come back empty.
 			expr = fmt.Sprintf("count by (%s) (last_over_time(%s{%s}[%s]))",
 				strings.Join(serviceResourceLabels, ", "), targetInfo,
-				selector(oq, dialect, statusMapping), rangeFor(q))
+				filterSel(), rangeFor(q))
 			meta = models.Metadata{DisplayName: "service resources", Unit: "short"}
 			by, series = strings.Join(serviceResourceLabels, ","), false
 		case "service.call.resets":
 			// Counter resets in the last hour: inflated or restarting writers.
-			expr = fmt.Sprintf("max by (service_name) (resets(%s{%s}[1h]))", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			expr = fmt.Sprintf("max by (service_name) (resets(%s{%s}[1h]))", spanMetricsCalls, filterSel())
 			meta = models.Metadata{DisplayName: "counter resets", Unit: "short"}
 			by, series = "service_name", false
 		case "service.call.samples":
 			// Samples per minute on the busiest series (5m window / 5).
-			expr = fmt.Sprintf("max by (service_name) (count_over_time(%s{%s}[5m])) / 5", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			expr = fmt.Sprintf("max by (service_name) (count_over_time(%s{%s}[5m])) / 5", spanMetricsCalls, filterSel())
 			meta = models.Metadata{DisplayName: "samples per minute", Unit: "short"}
 			by, series = "service_name", false
 		case "service.call.raw":
 			// Raw samples of every series of one service (a matrix).
 			if !hasServiceName(oq) {
-				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("service.call.raw needs a service.name filter")
+				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("service.call.raw needs a service.name filter with op = and a non-empty value")
 			}
-			expr = fmt.Sprintf("%s{%s}[2m]", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			expr = fmt.Sprintf("%s{%s}[2m]", spanMetricsCalls, filterSel())
 			meta = models.Metadata{DisplayName: "raw call samples", Unit: "short"}
 			by, series = "", false
 		case "pipeline.spanmetrics.spans":
@@ -342,6 +352,9 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			"unknown verb %q (known: services, dependencyGraph, aggregate, logs)", oq.Verb)
 	}
 
+	if selErr != nil {
+		return nil, SignalType{}, models.Metadata{}, selErr
+	}
 	model = map[string]any{
 		"datasource":    oq.Target,
 		"refId":         "A",
@@ -365,22 +378,22 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 // fragment, reusing the filter layer's compiler — verbs and links share
 // models.Filter, so they share the contract too. An empty filter list
 // yields an empty fragment (used as {...} verbatim in recipes).
-func selector(oq models.ObjectQuery, dialect string, statusMapping map[string]map[string]string) string {
+//
+// A filter that fails to compile is an error: dropping it would widen the
+// selector and answer a scoped question with a fleet-wide number.
+func selector(oq models.ObjectQuery, dialect string, statusMapping map[string]map[string]string) (string, error) {
 	if len(oq.Filters) == 0 {
-		return ""
+		return "", nil
 	}
 	parts := make([]string, 0, len(oq.Filters))
 	for _, f := range oq.Filters {
 		m, _, err := compileFilter(dialect, f, statusMapping)
 		if err != nil {
-			continue // verbs degrade quietly per the filter layer's rule
+			return "", fmt.Errorf("filter %s: %w", f.Key, err)
 		}
 		parts = append(parts, m)
 	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, ", ")
+	return strings.Join(parts, ", "), nil
 }
 
 func first(v models.VarValue, fallback string) string {
@@ -489,10 +502,12 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 	return sel, nil
 }
 
-// hasServiceName reports whether the query filters on service.name.
+// hasServiceName reports whether the query pins one service: a service.name
+// filter with op = and a non-empty value. != and the regex ops (and an empty
+// value) match many services, which would make a raw matrix fleet-wide.
 func hasServiceName(oq models.ObjectQuery) bool {
 	for _, f := range oq.Filters {
-		if f.Key == "service.name" {
+		if f.Key == "service.name" && f.Op == "=" && f.Value != "" {
 			return true
 		}
 	}

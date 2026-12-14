@@ -115,8 +115,52 @@ func TestJaegerExportersPinned(t *testing.T) {
 
 func TestCallRawNeedsService(t *testing.T) {
 	_, err := trustQuery(t, "service.call.raw", nil)
-	if err == nil || err.Error() != "service.call.raw needs a service.name filter" {
+	if err == nil || err.Error() != callRawNeedsService {
 		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+const callRawNeedsService = "service.call.raw needs a service.name filter with op = and a non-empty value"
+
+// A raw matrix of "every service but cart" or of a regex is fleet-wide: only
+// an exact, non-empty service.name = <name> bounds it.
+func TestCallRawGuardRequiresExactName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		f    models.Filter
+		ok   bool
+	}{
+		{"not-equal refused", models.Filter{Key: "service.name", Op: "!=", Value: "cart"}, false},
+		{"regex refused", models.Filter{Key: "service.name", Op: "=~", Value: ".*"}, false},
+		{"not-regex refused", models.Filter{Key: "service.name", Op: "!~", Value: "cart"}, false},
+		{"empty value refused", models.Filter{Key: "service.name", Op: "=", Value: ""}, false},
+		{"other key refused", models.Filter{Key: "k8s.namespace.name", Op: "=", Value: "x"}, false},
+		{"equals a name allowed", models.Filter{Key: "service.name", Op: "=", Value: "cart"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := trustQuery(t, "service.call.raw", []models.Filter{tc.f})
+			if tc.ok && err != nil {
+				t.Errorf("want allowed, got %v", err)
+			}
+			if !tc.ok && (err == nil || err.Error() != callRawNeedsService) {
+				t.Errorf("want %q, got %v", callRawNeedsService, err)
+			}
+		})
+	}
+}
+
+// A filter that cannot compile must fail the query: dropping it would widen
+// the selector (a fleet-wide answer to a scoped question).
+func TestVerbFilterThatFailsToCompileIsAnError(t *testing.T) {
+	for _, f := range []models.Filter{
+		{Key: "service.name", Op: "=~", Value: "(unclosed"},
+		{Key: "service.name", Op: "like", Value: "cart"},
+	} {
+		_, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+			map[string]models.VarValue{"metric": {"service.call.resets"}}, []models.Filter{f})
+		if err == nil {
+			t.Errorf("filter %+v: want an error, got none", f)
+		}
 	}
 }
 
