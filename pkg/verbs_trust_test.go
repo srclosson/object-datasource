@@ -60,3 +60,82 @@ func TestDictionaryErrorListsServiceResource(t *testing.T) {
 		t.Errorf("known list should name service.resource: %v", err)
 	}
 }
+
+func trustQuery(t *testing.T, metric string, filters []models.Filter) (map[string]any, error) {
+	t.Helper()
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {metric}}, filters)
+	return model, err
+}
+
+func TestSynthesizeTrustMetrics(t *testing.T) {
+	cart := []models.Filter{{Key: "service.name", Op: "=", Value: "cart"}}
+	cases := []struct {
+		metric  string
+		filters []models.Filter
+		want    string
+	}{
+		{"service.call.resets", cart, `max by (service_name) (resets(traces_span_metrics_calls_total{service_name="cart"}[1h]))`},
+		{"service.call.resets", nil, `max by (service_name) (resets(traces_span_metrics_calls_total{}[1h]))`},
+		{"service.call.samples", cart, `max by (service_name) (count_over_time(traces_span_metrics_calls_total{service_name="cart"}[5m])) / 5`},
+		{"service.call.raw", cart, `traces_span_metrics_calls_total{service_name="cart"}[2m]`},
+		{"pipeline.spanmetrics.spans", nil, `sum(rate(traces_span_metrics_calls_total[5m]))`},
+		{"pipeline.accepted.spans", nil, `sum(rate(otelcol_receiver_accepted_spans[5m]))`},
+		{"pipeline.exported.spans", nil, `sum(rate(otelcol_exporter_sent_spans{exporter=~"zipkin"}[5m]))`},
+		{"pipeline.written.spans", nil, `sum(rate(jaeger_collector_spans_saved_by_svc_total[5m]))`},
+	}
+	for _, c := range cases {
+		model, err := trustQuery(t, c.metric, c.filters)
+		if err != nil {
+			t.Fatalf("%s: %v", c.metric, err)
+		}
+		if got, _ := model["expr"].(string); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.metric, got, c.want)
+		}
+		if model["queryType"] != "instant" || model["instant"] != true || model["range"] != false {
+			t.Errorf("%s must be instant: %v", c.metric, model)
+		}
+		if l, _ := model["legendFormat"].(string); strings.Contains(l, "{{}}") {
+			t.Errorf("%s: empty label in legend %q", c.metric, l)
+		}
+	}
+}
+
+// PromQL =~ is fully anchored, so "zipkin" does not match "zipkin/medussa",
+// which exports to another cluster's Jaeger and must not be counted.
+func TestJaegerExportersPinned(t *testing.T) {
+	if jaegerExporters != "zipkin" {
+		t.Errorf("jaegerExporters must be the bare anchored name zipkin, got %q", jaegerExporters)
+	}
+	model, _ := trustQuery(t, "pipeline.exported.spans", nil)
+	if e, _ := model["expr"].(string); strings.Contains(e, "medussa") || strings.Contains(e, ".*") {
+		t.Errorf("must not match zipkin/medussa: %s", e)
+	}
+}
+
+func TestCallRawNeedsService(t *testing.T) {
+	_, err := trustQuery(t, "service.call.raw", nil)
+	if err == nil || err.Error() != "service.call.raw needs a service.name filter" {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestTrustMetricsEscapeServiceName(t *testing.T) {
+	f := []models.Filter{{Key: "service.name", Op: "=", Value: `a"b\c.d`}}
+	for _, m := range []string{"service.resource", "service.call.resets"} {
+		model, err := trustQuery(t, m, f)
+		if err != nil {
+			t.Fatalf("%s: %v", m, err)
+		}
+		if e, _ := model["expr"].(string); !strings.Contains(e, `service_name="a\"b\\c.d"`) {
+			t.Errorf("%s: service name not escaped: %s", m, e)
+		}
+	}
+}
+
+func TestDictionaryErrorListsTrustMetrics(t *testing.T) {
+	_, err := trustQuery(t, "node.heat", nil)
+	if err == nil || !strings.Contains(err.Error(), "service.call.resets") || !strings.Contains(err.Error(), "pipeline.written.spans") {
+		t.Errorf("known list should name trust metrics: %v", err)
+	}
+}

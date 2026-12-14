@@ -38,14 +38,26 @@ const (
 	serviceGraphLatency = "traces_service_graph_request_server_seconds_bucket"
 )
 
-// labelList guards a caller-supplied `by`: label names only, comma-separated,
-// so the parameter can never smuggle PromQL into a recipe.
 // serviceResourceLabels are the target_info labels service.resource groups by.
 var serviceResourceLabels = []string{
 	"cluster", "k8s_namespace_name", "k8s_kind", "k8s_owner_name", "k8s_deployment_name",
 	"k8s_statefulset_name", "k8s_daemonset_name", "k8s_pod_name", "service_version", "deployment_environment",
 }
 
+// Pipeline selectors, pinned on hydra 2026-12-14. The collector has three
+// exporters: zipkin (to hydra's Jaeger), zipkin/medussa (another cluster's
+// Jaeger, must NOT count) and clickhouse. PromQL =~ is fully anchored, so
+// "zipkin" excludes "zipkin/medussa". Jaeger is v1, so spans stored come from
+// jaeger_collector_spans_saved_by_svc_total. Observed then: exporter zipkin
+// 640.75 spans/s, Jaeger saved 640.31, collector accepted
+// (otelcol_receiver_accepted_spans, no _total) 638.36.
+const (
+	jaegerExporters = "zipkin"
+	jaegerWritten   = "sum(rate(jaeger_collector_spans_saved_by_svc_total[5m]))"
+)
+
+// labelList guards a caller-supplied `by`: label names only, comma-separated,
+// so the parameter can never smuggle PromQL into a recipe.
 var labelList = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(,[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 
 // Data typing of a verb result: which OTel signal the frames belong to and
@@ -257,6 +269,40 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 				selector(oq, dialect, statusMapping), rangeFor(q))
 			meta = models.Metadata{DisplayName: "service resources", Unit: "short"}
 			by, series = strings.Join(serviceResourceLabels, ","), false
+		case "service.call.resets":
+			// Counter resets in the last hour: inflated or restarting writers.
+			expr = fmt.Sprintf("max by (service_name) (resets(%s{%s}[1h]))", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			meta = models.Metadata{DisplayName: "counter resets", Unit: "short"}
+			by, series = "service_name", false
+		case "service.call.samples":
+			// Samples per minute on the busiest series (5m window / 5).
+			expr = fmt.Sprintf("max by (service_name) (count_over_time(%s{%s}[5m])) / 5", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			meta = models.Metadata{DisplayName: "samples per minute", Unit: "short"}
+			by, series = "service_name", false
+		case "service.call.raw":
+			// Raw samples of every series of one service (a matrix).
+			if !hasServiceName(oq) {
+				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("service.call.raw needs a service.name filter")
+			}
+			expr = fmt.Sprintf("%s{%s}[2m]", spanMetricsCalls, selector(oq, dialect, statusMapping))
+			meta = models.Metadata{DisplayName: "raw call samples", Unit: "short"}
+			by, series = "", false
+		case "pipeline.spanmetrics.spans":
+			expr = fmt.Sprintf("sum(rate(%s[5m]))", spanMetricsCalls)
+			meta = models.Metadata{DisplayName: "spanmetrics spans", Unit: "reqps"}
+			by, series = "", false
+		case "pipeline.accepted.spans":
+			expr = "sum(rate(otelcol_receiver_accepted_spans[5m]))"
+			meta = models.Metadata{DisplayName: "collector accepted spans", Unit: "reqps"}
+			by, series = "", false
+		case "pipeline.exported.spans":
+			expr = fmt.Sprintf("sum(rate(otelcol_exporter_sent_spans{exporter=~%q}[5m]))", jaegerExporters)
+			meta = models.Metadata{DisplayName: "spans exported to Jaeger", Unit: "reqps"}
+			by, series = "", false
+		case "pipeline.written.spans":
+			expr = jaegerWritten
+			meta = models.Metadata{DisplayName: "spans written by Jaeger", Unit: "reqps"}
+			by, series = "", false
 		case "dependency.call.rate", "dependency.error.rate", "dependency.p95.latency":
 			if source == "" {
 				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("%s needs a %q parameter", metricParam, "source")
@@ -279,9 +325,12 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		default:
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
 				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency, "+
-					"service.latency.histogram, service.resource, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
+					"service.latency.histogram, service.resource, service.call.resets, service.call.samples, service.call.raw, "+
+					"pipeline.spanmetrics.spans, pipeline.accepted.spans, pipeline.exported.spans, pipeline.written.spans, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
 		}
-		legend = "{{" + strings.ReplaceAll(by, ",", "}} {{") + "}}"
+		if by != "" {
+			legend = "{{" + strings.ReplaceAll(by, ",", "}} {{") + "}}"
+		}
 		sig = SignalType{
 			Signals: []string{"metrics"},
 			DerivedFrom: []string{"traces->metrics"},
@@ -438,4 +487,14 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 		sel += ` |~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(search)) + `"`
 	}
 	return sel, nil
+}
+
+// hasServiceName reports whether the query filters on service.name.
+func hasServiceName(oq models.ObjectQuery) bool {
+	for _, f := range oq.Filters {
+		if f.Key == "service.name" {
+			return true
+		}
+	}
+	return false
 }
