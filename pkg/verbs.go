@@ -368,6 +368,9 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 	if series {
 		model["queryType"], model["instant"], model["range"] = "range", false, true
 	}
+	if oq.Verb == "aggregate" && metricParam == "service.p95.latency" && first(oq.Params["exemplars"], "") == "true" {
+		model["exemplar"] = true
+	}
 	if legend != "" {
 		model["legendFormat"] = legend
 	}

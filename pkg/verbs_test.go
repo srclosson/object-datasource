@@ -278,3 +278,47 @@ func TestLevelPipelineNamesPinoLevels(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregateP95ExemplarsParam(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.p95.latency"}, "exemplars": {"true"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model["exemplar"] != true {
+		t.Errorf("exemplars=true should set exemplar on the p95 model: %v", model["exemplar"])
+	}
+}
+
+func TestAggregateP95NoExemplarsByDefault(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.p95.latency"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := model["exemplar"]; ok {
+		t.Errorf("default p95 model must not carry an exemplar key: %v", model["exemplar"])
+	}
+}
+
+func TestAggregateRateIgnoresExemplars(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.call.rate"}, "exemplars": {"true"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := model["exemplar"]; ok {
+		t.Errorf("service.call.rate must ignore the exemplars param: %v", model["exemplar"])
+	}
+}
+
+func TestAggregateP95ExemplarsOtherValue(t *testing.T) {
+	model, _, _, err := verbQuery("aggregate", "metrics", "prometheus",
+		map[string]models.VarValue{"metric": {"service.p95.latency"}, "exemplars": {"yes"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := model["exemplar"]; ok {
+		t.Errorf("only the exact value \"true\" enables exemplars: %v", model["exemplar"])
+	}
+}
