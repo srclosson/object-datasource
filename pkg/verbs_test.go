@@ -322,3 +322,79 @@ func TestAggregateP95ExemplarsOtherValue(t *testing.T) {
 		t.Errorf("only the exact value \"true\" enables exemplars: %v", model["exemplar"])
 	}
 }
+
+func TestLogsParserStage(t *testing.T) {
+	const drop = " | drop __error__, __error_details__"
+	cases := []struct {
+		name   string
+		params map[string]models.VarValue
+		stage  string
+	}{
+		{"json", map[string]models.VarValue{"parser": {"json"}}, " | json" + drop},
+		{"logfmt", map[string]models.VarValue{"parser": {"logfmt"}}, " | logfmt" + drop},
+		{"pattern", map[string]models.VarValue{"parser": {"pattern"}, "pattern": {"<ip> \"<path>\" <_>\\n"}},
+			` | pattern "<ip> \"<path>\" <_>\\n"` + drop},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			model, _, _, err := verbQuery("logs", "loki", "loki", c.params, []models.Filter{
+				{Key: "service.name", Op: "=", Value: "checkout"},
+				{Key: "parsed:user_id", Op: "=", Value: "42"},
+				{Key: "k8s.pod.name", Op: "=", Value: "p-1"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := `{service_name="checkout"}` + levelPipeline + c.stage + ` | user_id="42" | pod="p-1"`
+			if model["expr"] != want {
+				t.Errorf("expr:\n got %s\nwant %s", model["expr"], want)
+			}
+		})
+	}
+}
+
+func TestLogsParsedNeedsParser(t *testing.T) {
+	_, _, _, err := verbQuery("logs", "loki", "loki", nil, []models.Filter{
+		{Key: "service.name", Op: "=", Value: "checkout"},
+		{Key: "parsed:user_id", Op: "=", Value: "42"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "parser") {
+		t.Errorf("want parser error, got %v", err)
+	}
+}
+
+func TestLogsParserRejects(t *testing.T) {
+	svc := models.Filter{Key: "service.name", Op: "=", Value: "checkout"}
+	bad := []struct {
+		name    string
+		params  map[string]models.VarValue
+		filters []models.Filter
+	}{
+		{"unknown parser", map[string]models.VarValue{"parser": {"yaml"}}, []models.Filter{svc}},
+		{"pattern without capture", map[string]models.VarValue{"parser": {"pattern"}, "pattern": {"<_> literal"}}, []models.Filter{svc}},
+		{"pattern missing", map[string]models.VarValue{"parser": {"pattern"}}, []models.Filter{svc}},
+		{"bad field", map[string]models.VarValue{"parser": {"json"}}, []models.Filter{svc, {Key: "parsed:bad-name", Op: "=", Value: "1"}}},
+	}
+	for _, c := range bad {
+		if _, _, _, err := verbQuery("logs", "loki", "loki", c.params, c.filters); err == nil {
+			t.Errorf("%s: want error", c.name)
+		}
+	}
+}
+
+func TestLogVolumeByParsedField(t *testing.T) {
+	svc := []models.Filter{{Key: "service.name", Op: "=", Value: "checkout"}}
+	model, _, _, err := verbQuery("aggregate", "loki", "loki",
+		map[string]models.VarValue{"metric": {"log.volume"}, "by": {"parsed:user_id"}, "parser": {"logfmt"}}, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expr, _ := model["expr"].(string)
+	if !strings.HasPrefix(expr, "sum by (user_id) (count_over_time(") || !strings.Contains(expr, " | logfmt | drop __error__, __error_details__ ") {
+		t.Errorf("expr: %s", expr)
+	}
+	if _, _, _, err := verbQuery("aggregate", "loki", "loki",
+		map[string]models.VarValue{"metric": {"log.volume"}, "by": {"parsed:user_id"}}, svc); err == nil {
+		t.Errorf("by parsed: without parser should fail")
+	}
+}

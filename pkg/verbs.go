@@ -217,7 +217,14 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("log.volume has no %q recipe (it reads Loki)", dialect)
 		}
 		by := first(oq.Params["by"], "log.level")
-		if !canonicalKey.MatchString(by) {
+		if field, ok := strings.CutPrefix(by, parsedPrefix); ok {
+			if !parsedField.MatchString(field) {
+				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: %q is not a valid parsed field name", field)
+			}
+			if first(oq.Params["parser"], "") == "" {
+				return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: by %q needs a parser param (json, logfmt or pattern)", by)
+			}
+		} else if !canonicalKey.MatchString(by) {
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: %q is not a canonical key", by)
 		}
 		sel, err := logSelector(oq)
@@ -421,10 +428,59 @@ var lokiLogLabels = map[string]string{
 }
 
 func lokiLogLabel(key string) string {
+	if field, ok := strings.CutPrefix(key, parsedPrefix); ok {
+		return field
+	}
 	if l, ok := lokiLogLabels[key]; ok {
 		return l
 	}
 	return dialectLabel(key)
+}
+
+// parsedPrefix marks a filter/grouping key that names a field produced by the
+// query's parser stage; parsedField is the shape of that field name.
+const parsedPrefix = "parsed:"
+
+var parsedField = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// patternSlot finds the named <x> captures of a LogQL pattern.
+var patternSlot = regexp.MustCompile(`<([a-zA-Z_][a-zA-Z0-9_]*)>`)
+
+// strEscape escapes for a double-quoted LogQL string (backslash, quote,
+// newline), matching the Infrastructure Drilldown's parsed.ts strEscape.
+func strEscape(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return strings.ReplaceAll(s, "\n", `\n`)
+}
+
+// parserStage compiles the parser/pattern params into the LogQL stage
+// (matching parsed.ts parserStage); "" when no parser is asked for.
+func parserStage(oq models.ObjectQuery) (string, error) {
+	kind := first(oq.Params["parser"], "")
+	const drop = " | drop __error__, __error_details__"
+	switch kind {
+	case "":
+		return "", nil
+	case "json":
+		return " | json" + drop, nil
+	case "logfmt":
+		return " | logfmt" + drop, nil
+	case "pattern":
+		pattern := first(oq.Params["pattern"], "")
+		named := false
+		for _, m := range patternSlot.FindAllStringSubmatch(pattern, -1) {
+			if m[1] != "_" {
+				named = true
+				break
+			}
+		}
+		if !named {
+			return "", fmt.Errorf("parser pattern needs a pattern param with at least one named capture such as <field>")
+		}
+		return ` | pattern "` + strEscape(pattern) + `"` + drop, nil
+	}
+	return "", fmt.Errorf("parser %q is not one of json, logfmt, pattern", kind)
 }
 
 // levelPipeline derives one canonical level per line as label log_level:
@@ -447,9 +503,21 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 		key, op string
 		values  []string
 	}
+	stage, err := parserStage(oq)
+	if err != nil {
+		return "", err
+	}
 	var groups []*group
 	idx := map[string]*group{}
 	for _, f := range oq.Filters {
+		if field, ok := strings.CutPrefix(f.Key, parsedPrefix); ok {
+			if !parsedField.MatchString(field) {
+				return "", fmt.Errorf("filter %s: %q is not a valid parsed field name", f.Key, field)
+			}
+			if stage == "" {
+				return "", fmt.Errorf("filter %s needs a parser param (json, logfmt or pattern)", f.Key)
+			}
+		}
 		k := f.Key + "\x00" + f.Op
 		if g, ok := idx[k]; ok && (f.Op == "=" || f.Op == "!=") {
 			g.values = append(g.values, f.Value)
@@ -495,7 +563,7 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 	if len(stream) == 0 {
 		return "", fmt.Errorf("logs verbs need one service.name = filter (the stream selector)")
 	}
-	sel := "{" + strings.Join(stream, ", ") + "}" + levelPipeline
+	sel := "{" + strings.Join(stream, ", ") + "}" + levelPipeline + stage
 	for _, p := range pipeline {
 		sel += " | " + p
 	}
