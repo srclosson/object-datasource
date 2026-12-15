@@ -1,0 +1,10 @@
+{
+  "extends": "./.config/.eslintrc",
+  "overrides": [
+    {
+      "files": ["src/**/*.test.{ts,tsx}"],
+      "parserOptions": { "project": null },
+      "rules": { "deprecation/deprecation": "off" }
+    }
+  ]
+}

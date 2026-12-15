@@ -1,7 +1,6 @@
 package models
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -10,64 +9,145 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
 
-type QueryLinkConfigBase struct {
-	Name string  `json:"name,omitempty"`
-	UID  string  `json:"uid,omitempty"`
-	ID   float64 `json:"id,omitempty"`
+// DataSourceRef identifies the datasource a query link runs against
+type DataSourceRef struct {
+	UID  string `json:"uid"`
+	Type string `json:"type,omitempty"`
 }
 
-type SettingsIn struct {
-	QueryLinkConfigBase
-	QueryLinks []map[string]interface{} `json:"queryLinks,omitempty"`
+// QueryLink is a query written once by someone who knows the target datasource, and given a
+// place in the tree by its dot-separated name
+type QueryLink struct {
+	ID       string          `json:"id,omitempty"`
+	Name     string          `json:"name,omitempty"`
+	UID      string          `json:"uid,omitempty"`
+	Query    json.RawMessage `json:"query,omitempty"`
+	Metadata Metadata        `json:"metadata,omitempty"`
 }
 
-// Settings - all filled from
+// Datasource is the target datasource
+func (l QueryLink) Datasource() DataSourceRef {
+	return datasourceOf(l.Query, l.UID)
+}
+
+// datasourceOf is the datasource a query names, falling back to uid
+func datasourceOf(query json.RawMessage, uid string) DataSourceRef {
+	var q struct {
+		Datasource *DataSourceRef `json:"datasource"`
+	}
+	_ = json.Unmarshal(query, &q)
+	if q.Datasource != nil && q.Datasource.UID != "" {
+		return *q.Datasource
+	}
+	return DataSourceRef{UID: uid}
+}
+
+type jsonData struct {
+	QueryLinks []QueryLink         `json:"queryLinks,omitempty"`
+	Folders    map[string]Metadata `json:"folders,omitempty"`
+	Cache      CacheSettings       `json:"cache,omitempty"`
+	// StatusMapping re-points the canonical status.code filter at a fleet'
+	// actual labels, per dialect: {"promql": {"error": "<matcher fragment>"},
+	// "loki": {"error": "<matcher fragment>"}}. A fragment is a whole
+	// matcher (label + operator + value) used verbatim for the '=' op, and
+	// operator-negated for '!='. The built-in contract mappings (contract
+	// §5) apply when omitted.
+	StatusMapping map[string]map[string]string `json:"statusMapping,omitempty"`
+	// UsageEvents turns on structured usage-event log lines (platform
+	// efficacy telemetry, contract §7) for queries through this bridge.
+	UsageEvents bool `json:"usageEvents,omitempty"`
+	// UsageEventsLokiPush, when set, additionally ships each usage event as
+	// a log stream to Loki's push API (in-cluster, no credentials), making
+	// them queryable in dashboards and Aiden.
+	UsageEventsLokiPush string `json:"usageEventsLokiPush,omitempty"`
+}
+
+// CacheSettings configure the query cache
+type CacheSettings struct {
+	// DefaultTTL is how long results are reused, in seconds, unless a folder or link says
+	// otherwise. Zero uses DefaultCacheTTL; a negative value turns the cache off.
+	DefaultTTL int `json:"defaultTtl,omitempty"`
+	// RedisAddress is host:port of a Redis server to share the cache through. Without one,
+	// each plugin process caches in memory.
+	RedisAddress string `json:"redisAddress,omitempty"`
+	RedisDB      int    `json:"redisDb,omitempty"`
+	// RedisPassword comes from the secure settings
+	RedisPassword string `json:"-"`
+}
+
+// DefaultCacheTTL is how long results are reused, in seconds, when the settings don't say
+const DefaultCacheTTL = 30
+
+// Settings are the datasource instance's settings
 type Settings struct {
-	backend.DataSourceInstanceSettings
-	Request       ProxiedDataRequest
-	Authorization string
+	// GrafanaURL overrides Grafana's root_url for calls to its API, for when root_url isn't
+	// reachable from the plugin (for example inside a container)
+	GrafanaURL string
+	// ServiceAccountToken is a token pasted into the datasource settings. Used when Grafana
+	// hasn't given the plugin a managed service account.
+	ServiceAccountToken string
+	QueryLinks          []QueryLink
+	// Folders is the metadata of folders in the tree, by path
+	Folders map[string]Metadata
+	Cache   CacheSettings
+	// StatusMapping re-points canonical status.code filters at fleet labels
+	StatusMapping map[string]map[string]string
+	// UsageEvents emits structured query usage log lines
+	UsageEvents bool
+	// UsageEventsLokiPush is Loki's push endpoint for the same events
+	UsageEventsLokiPush string
 }
 
-// LoadSettings will read and validate Settings from the DataSourceConfg
+// LoadSettings reads Settings from the datasource configuration
 func LoadSettings(config backend.DataSourceInstanceSettings) (*Settings, error) {
-	settingsIn := &SettingsIn{}
-	settings := &Settings{}
-
-	backend.Logger.Debug("config", "config", config.JSONData)
-
-	if err := json.Unmarshal(config.JSONData, &settingsIn); err != nil {
-		return settings, fmt.Errorf("could not unmarshal DataSourceInfo json: %w", err)
-	}
-
-	settings.URL = config.URL
-	settings.ID = config.ID
-	settings.Name = config.Name
-	settings.User = config.User
-	settings.Database = config.Database
-	settings.BasicAuthEnabled = config.BasicAuthEnabled
-	settings.BasicAuthUser = config.BasicAuthUser
-
-	settings.Request = ProxiedDataRequest{
-		From:    fmt.Sprintf("%d", time.Now().Add(-1*time.Duration(10)*time.Minute).UnixNano()/int64(time.Millisecond)),
-		To:      fmt.Sprintf("%d", time.Now().UnixNano()/int64(time.Millisecond)),
-		Queries: make([]json.RawMessage, 0),
-	}
-
-	for _, queryLink := range settingsIn.QueryLinks {
-		//query := queryLink["query"].(map[string]interface{})
-		json, err := json.Marshal(queryLink["query"])
-		backend.Logger.Debug("Adding query", "json", string(json))
-		if err != nil {
-			return nil, err
+	var jd jsonData
+	if len(config.JSONData) > 0 {
+		if err := json.Unmarshal(config.JSONData, &jd); err != nil {
+			return nil, fmt.Errorf("could not read the datasource settings: %w", err)
 		}
-
-		settings.Request.Queries = append(settings.Request.Queries, json)
 	}
-	settings.Authorization = GetBasicAuthFromUsernameAndPassword(config.BasicAuthUser, config.DecryptedSecureJSONData["basicAuthPassword"])
-
+	settings := &Settings{
+		GrafanaURL:          strings.TrimRight(strings.TrimSpace(config.URL), "/"),
+		ServiceAccountToken: strings.TrimSpace(config.DecryptedSecureJSONData["serviceAccountToken"]),
+		QueryLinks:          jd.QueryLinks,
+		Folders:             jd.Folders,
+		Cache:               jd.Cache,
+		StatusMapping:       jd.StatusMapping,
+		UsageEvents:         jd.UsageEvents,
+		UsageEventsLokiPush: jd.UsageEventsLokiPush,
+	}
+	settings.Cache.RedisAddress = strings.TrimSpace(settings.Cache.RedisAddress)
+	settings.Cache.RedisPassword = config.DecryptedSecureJSONData["redisPassword"]
 	return settings, nil
 }
 
-func GetBasicAuthFromUsernameAndPassword(username string, password string) string {
-	return "Basic " + base64.StdEncoding.EncodeToString(([]byte)(strings.TrimSpace(username)+":"+strings.TrimSpace(password)))
+// CacheTTL is how long a link's results are reused: its own or its folders' setting, or the
+// datasource's default. Zero means not cached.
+func (s *Settings) CacheTTL(md Metadata) time.Duration {
+	ttl := s.Cache.DefaultTTL
+	if ttl == 0 {
+		ttl = DefaultCacheTTL
+	}
+	if md.CacheTTL != nil {
+		ttl = *md.CacheTTL
+	}
+	if ttl < 0 {
+		return 0
+	}
+	return time.Duration(ttl) * time.Second
+}
+
+// FindLink returns the query link with this id, or failing that, this name
+func (s *Settings) FindLink(id, name string) (QueryLink, bool) {
+	for _, l := range s.QueryLinks {
+		if id != "" && l.ID == id {
+			return l, true
+		}
+	}
+	for _, l := range s.QueryLinks {
+		if name != "" && l.Name == name {
+			return l, true
+		}
+	}
+	return QueryLink{}, false
 }

@@ -1,70 +1,59 @@
 package models
 
 import (
-	"github.com/grafana/grafana-plugin-sdk-go/data"
+	"encoding/json"
+	"fmt"
 )
 
-// QueryLinkConfig ...
-type QueryLinkConfig struct {
-	Name  string                 `json:"name"`
-	Query map[string]interface{} `json:"query,omitempty"`
-	UID   string                 `json:"uid"`
+// ObjectQuery is a panel's or alert rule's query: a reference to a query link, which is
+// resolved from the datasource settings each time it runs
+type ObjectQuery struct {
+	LinkID string `json:"linkId,omitempty"`
+	// Name is the link's path in the tree, kept for display and as a fallback for links
+	// saved before they had ids
+	Name string `json:"name,omitempty"`
+	// Variables are the values of the dashboard variables the link's query uses
+	Variables map[string]VarValue `json:"variables,omitempty"`
+	// Filters are canonical (semantic-convention) filters the caller applies to the
+	// link's operation — e.g. {key: "status.code", op: "=", value: "error"}. They are
+	// compiled per target datasource dialect (see package filters in the datasource
+	// package) and injected where the link's query carries a ${__filters:raw} marker.
+	// Keys are semantic-convention names only; dialect labels never cross this boundary.
+	Filters []Filter `json:"filters,omitempty"`
+	// Verb selects a canonical question (verb layer, docs/verbs-layer.md) instead of a
+	// link: the backend synthesizes the target dialect's entire query. LinkID/Name are
+	// ignored when Verb is set.
+	Verb string `json:"verb,omitempty"`
+	// Target is the datasource the verb runs against
+	Target DataSourceRef `json:"target,omitempty"`
+	// Params are the verb's canonical parameters (e.g. metric: "service.call.rate" for
+	// aggregate). Values are canonical only; dialect terms never cross this boundary.
+	Params map[string]VarValue `json:"params,omitempty"`
 }
 
-type TypeInfo struct {
-	Frame    string `json:"frame,omitempty"`
-	Nullable bool   `json:"nullable,omitempty"`
+// Filter is one canonical filter: a semantic-convention key, a comparison
+// operator and a value. The value is literal for '=' and '!=' and a regex for
+// '=~' and '!~'.
+type Filter struct {
+	Key   string `json:"key"`
+	Op    string `json:"op"`
+	Value string `json:"value"`
 }
 
-type Field struct {
-	Name     string            `json:"name,omitempty"`
-	Labels   map[string]string `json:"config,omitempty"`
-	State    *data.FieldConfig `json:"state,omitempty"`
-	Type     string            `json:"type,omitempty"`
-	TypeInfo TypeInfo          `json:"typeinfo,omitempty"`
-	Values   []interface{}     `json:"values,omitempty"`
-}
+// VarValue is a template variable's value: one value, or several for a multi-value variable
+type VarValue []string
 
-type Frame struct {
-	// Name is used in some Grafana visualizations.
-	Name string `json:"name"`
-
-	// Fields are the columns of a frame.
-	// All Fields must be of the same the length when marshalling the Frame for transmission.
-	Fields []*Field
-
-	// RefID is a property that can be set to match a Frame to its orginating query.
-	RefID string
-
-	// Meta is metadata about the Frame, and includes space for custom metadata.
-	Meta *data.FrameMeta
-}
-
-type DataQueryResponse struct {
-	Data []*Frame `json:"data"`
-}
-
-// ObjectDataQuery ...
-type ObjectDataQuery struct {
-	Name     string            `json:"name"`
-	Config   QueryLinkConfig   `json:"config"`
-	Response DataQueryResponse `json:"response"`
-}
-
-type ProxiedResponse struct {
-	// Responses is a map of RefIDs (Unique Query ID) to *DataResponse.
-	Responses ProxiedResponses `json:"results"`
-}
-
-type ProxiedResponses map[string]ProxiedDataResponse
-
-type ProxiedDataResponse struct {
-	Frames []*data.Frame `json:"frames"`
-}
-
-type ProxiedTimeSeriesDataResponse struct {
-	RefID      string   `json:"refId"`
-	Series     [][]byte `json:"series,omitempty"`
-	Tabes      [][]byte `json:"tables,omitempty"`
-	DataFrames [][]byte `json:"dataframes,omitempty"`
+// UnmarshalJSON accepts a string or an array of strings
+func (v *VarValue) UnmarshalJSON(b []byte) error {
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil {
+		*v = VarValue{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil {
+		return fmt.Errorf("a variable's value must be a string or an array of strings")
+	}
+	*v = many
+	return nil
 }

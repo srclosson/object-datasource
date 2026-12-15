@@ -1,165 +1,71 @@
-import React, { useState } from 'react';
-import { css } from 'emotion';
-import {
-  VariableSuggestion,
-  DataSourceInstanceSettings,
-  DataSourceJsonData,
-  DataSourceApi,
-  PanelData,
-  DataQuery,
-  LoadingState,
-} from '@grafana/data';
-import { Button, LegacyForms, stylesFactory, DataSourcePicker } from '@grafana/ui';
-import { getLegacyAngularInjector, getDataSourceSrv } from '@grafana/runtime';
-const { FormField } = LegacyForms;
-import { QueryLink } from '../types';
+import React, { useEffect } from 'react';
+import { css } from '@emotion/css';
+import { DataSourceInstanceSettings, GrafanaTheme2 } from '@grafana/data';
+import { Button, InlineField, Input, useStyles2 } from '@grafana/ui';
+import { DataSourcePicker, getDataSourceSrv } from '@grafana/runtime';
+import { Metadata, QueryLink } from '../types';
+import { metadataFor } from '../metadata';
+import { DatasourceQueryEditor } from './DatasourceQueryEditor';
+import { MetadataEditor } from './MetadataEditor';
+import { Preview } from './Preview';
 
-const getStyles = stylesFactory(() => ({
-  firstRow: css`
-    display: flex;
-  `,
-  nameField: css`
-    flex: 2;
-  `,
-  regexField: css`
-    flex: 3;
-  `,
+const getStyles = (theme: GrafanaTheme2) => ({
   row: css`
     display: flex;
-    align-items: baseline;
+    gap: ${theme.spacing(1)};
+    align-items: flex-start;
   `,
   editor: css`
     display: flex;
     flex-direction: column;
-    height: 100%;
+    padding: ${theme.spacing(1, 0)};
   `,
-}));
+});
 
 type Props = {
   value: QueryLink;
-  datasources?: Array<DataSourceInstanceSettings<DataSourceJsonData>>;
+  folders?: Record<string, Metadata>;
   onChange: (value: QueryLink) => void;
   onDelete: () => void;
-  suggestions: VariableSuggestion[];
   className?: string;
 };
 
-type State = {
-  queryString: string;
-  datasource: DataSourceApi | null;
-  query: DataQuery;
-};
+export const QueryLinkEditor = ({ value, folders, onChange, onDelete, className }: Props) => {
+  const styles = useStyles2(getStyles);
 
-export const QueryLinkEditor = (props: Props) => {
-  const { value, onChange, onDelete, className } = props;
-  const [state, setState] = useState<State>({
-    queryString: value.query ? JSON.stringify(value.query) : '',
-    datasource: null,
-    query: {
-      refId: '',
-    },
-  });
-
-  const styles = getStyles();
-
-  const handleChange = (field: keyof typeof value) => (event: React.ChangeEvent<HTMLInputElement>) => {
-    onChange({
-      ...value,
-      [field]: event.currentTarget.value,
-    });
-  };
-
-  const onQueryChange = (query: any) => {
-    console.log('We just got a query', query);
-    onChange({
-      ...props.value,
-      query,
-    });
-  };
-
-  const onRunQuery = () => {
-    console.log('We just got an onRunQuery event');
-  };
-
-  const renderPluginEditor = () => {
-    const { value } = props;
-    const { query } = value;
-    const { datasource } = state;
-    const timeRange = getLegacyAngularInjector().get('timeSrv').timeRange();
-    const data: PanelData = {
-      state: LoadingState.NotStarted,
-      series: [],
-      timeRange,
-    };
-
-    if (datasource?.components?.QueryEditor && query) {
-      const QueryEditor = datasource.components.QueryEditor;
-
-      return (
-        <QueryEditor
-          key={datasource?.name}
-          query={query}
-          datasource={datasource}
-          onChange={onQueryChange}
-          onRunQuery={onRunQuery}
-          data={data}
-          range={timeRange}
-          queries={[query]}
-        />
-      );
+  // A new link starts on the default datasource
+  useEffect(() => {
+    if (!value.uid) {
+      const ds = getDataSourceSrv().getInstanceSettings(null);
+      if (ds) {
+        onChange({ ...value, uid: ds.uid, query: { refId: '', datasource: { uid: ds.uid, type: ds.type } } });
+      }
     }
+    // Only for links without a datasource; onChange and value change on every edit
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value.uid]);
 
-    return <div>Data source plugin does not export any Query Editor component</div>;
-  };
-
-  const loadDatasource = async (uid?: string) => {
-    const { onChange } = props;
-    const dataSourceSrv = getDataSourceSrv();
-    let datasource: DataSourceApi;
-
-    if (uid) {
-      datasource = await dataSourceSrv.get(uid);
-    } else {
-      // Got the default datasource. Write out an onchange event
-      datasource = await dataSourceSrv.get();
-      onChange({
-        name: '',
-        uid: datasource.uid,
-        query: {
-          refId: '',
-        },
-      });
-    }
-
-    setState({
-      ...state,
-      datasource,
-    });
-  };
-
-  if (!state.datasource) {
-    loadDatasource(props.value.uid);
-  }
+  // What the link inherits: the metadata of the folders above it, without its own
+  const inherited = metadataFor({ ...value, metadata: undefined }, folders);
 
   return (
     <div className={className}>
-      <div className={styles.firstRow + ' gf-form'}>
-        <FormField
-          className={styles.nameField}
-          labelWidth={6}
-          // A bit of a hack to prevent using default value for the width from FormField
-          inputWidth={null}
+      <div className={styles.row}>
+        <InlineField
           label="Name"
-          type="text"
-          value={value.name}
-          tooltip={
-            'Think of this a a folder name. Columns in the query returned will be underneath this name as the folder name'
-          }
-          onChange={handleChange('name')}
-        />
+          labelWidth={12}
+          grow
+          tooltip="Where the link appears in the tree. Dots separate folders, e.g. plant.line1.temperature"
+        >
+          <Input
+            value={value.name ?? ''}
+            placeholder="folder.subfolder.name"
+            onChange={(e) => onChange({ ...value, name: e.currentTarget.value })}
+          />
+        </InlineField>
         <Button
-          variant={'destructive'}
-          title="Remove field"
+          variant="destructive"
+          title="Remove query link"
           icon="times"
           onClick={(event) => {
             event.preventDefault();
@@ -167,40 +73,28 @@ export const QueryLinkEditor = (props: Props) => {
           }}
         />
       </div>
-      <div className="gf-form">
-        <FormField
-          label={'Datasource'}
-          labelWidth={6}
-          inputEl={
-            <DataSourcePicker
-              // Uid and value should be always set in the db and so in the items.
-              onChange={(ds) => {
-                console.log('new ds', ds);
-                onChange({
-                  ...value,
-                  uid: ds.uid,
-                  query: {
-                    ...value.query,
-                    refId: value.name || '',
-                    datasource: ds.name,
-                  },
-                });
-                loadDatasource(ds.uid);
-              }}
-              current={value.uid}
-            />
+      <InlineField label="Datasource" labelWidth={12}>
+        <DataSourcePicker
+          current={value.uid}
+          onChange={(ds: DataSourceInstanceSettings) =>
+            onChange({
+              ...value,
+              uid: ds.uid,
+              query: { ...value.query, datasource: { uid: ds.uid, type: ds.type } },
+            })
           }
-          className={css`
-            width: 100%;
-          `}
         />
-      </div>
+      </InlineField>
       <div className={styles.editor}>
-        <div className="query-editor-row">
-          <div className="gf-form-group">{renderPluginEditor()}</div>
-        </div>
+        <DatasourceQueryEditor uid={value.uid} query={value.query} onChange={(query) => onChange({ ...value, query })} />
+        <Preview uid={value.uid} query={value.query} mode="data" />
       </div>
-      <div className={styles.row}></div>
+      <MetadataEditor
+        label="Metadata"
+        value={value.metadata}
+        inherited={inherited}
+        onChange={(metadata) => onChange({ ...value, metadata })}
+      />
     </div>
   );
 };

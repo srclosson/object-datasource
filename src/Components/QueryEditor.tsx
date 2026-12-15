@@ -1,77 +1,88 @@
-import React, { PureComponent } from 'react';
-import { QueryEditorProps } from '@grafana/data';
+import React, { useMemo } from 'react';
+import { css } from '@emotion/css';
+import { GrafanaTheme2, QueryEditorProps } from '@grafana/data';
+import { Button, Cascader, Stack, TagList, TextLink, useStyles2 } from '@grafana/ui';
 import { DataSource } from '../datasource';
-import { ObjectDataSourceOptions, ObjectQuery, QueryLink } from '../types';
-import { CascaderOption, Cascader } from '@grafana/ui';
-import { css } from 'emotion';
+import { ObjectDataSourceOptions, ObjectQuery } from '../types';
+import { buildTree } from '../tree';
+import { metadataFor } from '../metadata';
+import { findLink } from '../variables';
+import { VerbEditor } from './VerbEditor';
 
-const styles = {
+const getStyles = (theme: GrafanaTheme2) => ({
   full: css`
     width: 100% !important;
   `,
-};
+  about: css`
+    margin-top: ${theme.spacing(1)};
+    color: ${theme.colors.text.secondary};
+  `,
+});
 
 type Props = QueryEditorProps<DataSource, ObjectQuery, ObjectDataSourceOptions>;
 
-export class QueryEditor extends PureComponent<Props> {
-  buildTree = (): CascaderOption[] => {
-    const tree: CascaderOption[] = [];
-    let node: CascaderOption[] = tree;
-    const { queryLinks } = this.props.datasource.instanceSettings.jsonData;
-    if (queryLinks) {
-      queryLinks.forEach((q: QueryLink) => {
-        // If the user has set the name of the query link
-        if (q.name) {
-          const splitName = q.name.split('.');
-          for (let i = 0; i < splitName.length; i++) {
-            // If the node is already here, don't add it again.
-            const existingNodeIndex = node.findIndex((e) => e.label === splitName[i]);
+export const QueryEditor = ({ datasource, onChange, onRunQuery, query }: Props) => {
+  const styles = useStyles2(getStyles);
+  const { queryLinks: links, folders } = datasource.instanceSettings.jsonData;
+  const options = useMemo(() => buildTree(links ?? []), [links]);
+  const link = findLink(links, query);
+  const md = link ? metadataFor(link, folders) : undefined;
+  const labels = Object.entries(md?.labels ?? {}).map(([k, v]) => `${k}=${v}`);
 
-            if (existingNodeIndex >= 0) {
-              node = node[existingNodeIndex].items!;
-            } else {
-              const newNode: CascaderOption = {
-                label: splitName[i],
-                value: [...splitName.slice(0, i), splitName[i]].join('.'), //q,
-              };
-              node.push(newNode);
-              if (i < splitName.length - 1) {
-                newNode.items = [];
-                node = newNode.items;
-              }
-            }
-          }
-          node = tree;
-        }
-      });
-    }
-    return tree;
-  };
-
-  render() {
-    const { datasource, onChange, onRunQuery, query } = this.props;
-    console.log(query);
+  // Verb mode: a canonical question instead of a link (docs/verbs-layer.md)
+  if (query.verb) {
     return (
       <div className={styles.full}>
+        <VerbEditor query={query} onChange={onChange} onRunQuery={onRunQuery} />
+      </div>
+    );
+  }
+
+  return (
+    <div className={styles.full}>
+      <Stack gap={1}>
         <Cascader
           initialValue={query.name}
           separator="."
           changeOnSelect={true}
           displayAllSelectedLevels={true}
-          options={this.buildTree()}
-          onSelect={(e: string) => {
-            const queryLink: QueryLink | undefined = datasource.instanceSettings.jsonData.queryLinks?.find(
-              (ql: QueryLink) => ql.name && e === ql.name
-            );
-            if (queryLink && queryLink.query && queryLink.name) {
-              onChange({ ...query, name: queryLink.name, config: queryLink });
+          options={options}
+          onSelect={(path: string) => {
+            // Folders can be selected too; only a path that is a link changes the query
+            const selected = links?.find((l) => l.name === path);
+            if (selected) {
+              onChange({ ...query, linkId: selected.id, name: selected.name });
               onRunQuery();
-            } else {
-              onChange({ ...query, name: query.name });
             }
           }}
         />
-      </div>
-    );
-  }
-}
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="question-circle"
+          onClick={() => onChange({ ...query, verb: 'services', linkId: undefined, name: undefined })}
+          tooltip="Don't pick a query — ask a question instead (the verb layer)"
+        >
+          Ask instead
+        </Button>
+      </Stack>
+      {md && (md.description || labels.length > 0 || md.links?.length) && (
+        <div className={styles.about}>
+          {md.description && <div>{md.description}</div>}
+          {labels.length > 0 && <TagList tags={labels} />}
+          {md.links && md.links.length > 0 && (
+            <Stack gap={2}>
+              {md.links
+                .filter((l) => l.url)
+                .map((l, i) => (
+                  <TextLink key={i} href={l.url} external>
+                    {l.title || l.url}
+                  </TextLink>
+                ))}
+            </Stack>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

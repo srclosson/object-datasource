@@ -18,51 +18,97 @@ Query creators write queries in the datasource config like so:
 Query consumers access the data through a tree like heirarchy like so:
 ![Query Selection](https://github.com/srclosson/object-datasource/blob/main/src/img/query_editor_selection.png?raw=true "Query selection")
 
-### Frontend
+## How it runs
 
-1. Install dependencies
+Panels and alert rules store only a reference to a query link (`linkId`, plus its `name`). The
+backend looks the link up in the datasource settings each time a query runs and sends the link's
+query to its target datasource through Grafana's `/api/ds/query`, so editing a link updates every
+panel and alert that uses it.
 
-   ```bash
-   yarn install
-   ```
+The backend authenticates to Grafana's API as a service account:
 
-2. Build plugin in development mode or run in watch mode
+- **Managed (preferred):** with the `externalServiceAccounts` feature toggle and
+  `[auth] managed_service_accounts_enabled = true`, Grafana creates one for the plugin from the
+  `iam` permissions in `plugin.json`.
+- **Pasted:** otherwise, create a service account that can read and query the target
+  datasources, and paste its token into the datasource settings.
 
-   ```bash
-   yarn dev
-   ```
+Queries run as that service account, not as the viewer: anyone who can use this datasource sees
+what its links return. Give the service account only the datasources the links need.
 
-   or
+Dashboard variables in a link's query (`$var`, `${var:format}`) are filled in from the dashboard.
+Alert rules have no dashboard variables, so links used in alerts shouldn't depend on them.
 
-   ```bash
-   yarn watch
-   ```
+## Metadata
 
-3. Build plugin in production mode
+Folders and query links carry metadata that decorates their data: a description, unit, display
+name, min/max, thresholds, labels, and links to runbooks, explanations or manufacturers' pages.
+Metadata set on a folder applies to every link under it. A link's own values win, labels merge
+(the link's win), and links accumulate down the tree.
 
-   ```bash
-   yarn build
-   ```
+Labels can also come from other datasources. A label lookup is a query whose results become
+labels: a table's columns (an asset database, say) or a series' labels (a Prometheus `_info`
+metric). With a match label, each series gets the row whose column matches it, e.g. each `host`
+gets its own `manufacturer` and `location`; without one, every series gets the first row. A
+series keeps its own labels first, then lookups', then static labels. Lookups are cached for a
+minute, and one that fails becomes a warning on the panel rather than an error.
 
-### Backend
+The metadata reaches results three ways:
 
-1. Update [Grafana plugin SDK for Go](https://grafana.com/docs/grafana/latest/developers/plugins/backend/grafana-plugin-sdk-for-go/) dependency to the latest minor version:
+- **Field config**: panels show the unit, display name (`${__field.labels.x}` works),
+  description, min/max, threshold colors and clickable links without any panel setup.
+- **Labels** on every series, so alert rules can group and route on them.
+- **Frame metadata** (`meta.custom.objectDatasource`): the link's tree path and full metadata,
+  for transformations and other plugins.
 
-   ```bash
-   go get -u github.com/grafana/grafana-plugin-sdk-go
-   ```
+In the datasource settings, **Preview** runs a link's or a lookup's query and shows what comes
+back. It runs as you, in the browser, over the last 6 hours.
 
-2. Build backend plugin binaries for Linux, Windows and Darwin:
+## Query cache
 
-   ```bash
-   mage -v
-   ```
+Results are cached, so dashboards on popular links come back fast and the sources behind them
+get fewer queries:
 
-3. List all available Mage targets for additional commands:
+- **Where:** in Redis when the settings name one (shared by every Grafana, and kept across
+  plugin restarts), otherwise in each plugin process's memory (up to 64 MB).
+- **How long:** 30 seconds by default, set for the datasource, and per folder or link like
+  other metadata. `0` on a folder or link turns caching off for it, e.g. for live data.
+- **Moving ranges:** a range like "the last hour" is rounded to the cache time, so refreshes
+  within it share one entry. Data can be up to about twice the cache time old. Ranges shorter
+  than ten cache times aren't rounded.
+- **Identical queries at once** (many viewers, or panels on the same link) make one trip to the
+  source.
+- **Alert rules** always query the source, and the source is told the query is from one.
+- **Safety:** a cache failure never fails a query; it goes to the source. Only successful
+  results are cached, and editing a link changes its cache key. Metadata is applied after the
+  cache, so changes to it show at once.
+- **Metrics:** `grafana_object_datasource_cache_requests_total{result}` counts hits, misses,
+  shared queries, bypasses and cache errors.
 
-   ```bash
-   mage -l
-   ```
+## Development
+
+Requirements: Node 20+, Yarn 1, Go (the version in `go.mod`), and [mage](https://magefile.org).
+
+```bash
+yarn install
+yarn dev          # build the frontend and rebuild on change
+mage -v           # build the backend for all platforms
+yarn typecheck && yarn lint && yarn test:ci && go test ./pkg/...
+```
+
+### Running it locally
+
+The plugin runs in the local `aiden-grafana` container (<http://localhost:3333>), which mounts
+this repo's `dist/`. Start that stack with `../aiden-assistant/scripts/container-up.sh`, then:
+
+```bash
+yarn deploy:local        # rebuild and restart the plugin's backend (a few seconds)
+yarn deploy:local:full   # also restart Grafana, so browsers load the new frontend
+```
+
+Grafana caches the plugin's `module.js` in browsers by plugin version, which it reads at start-up.
+After a fast deploy, hard-reload the browser to see frontend changes. Don't restart
+`aiden-grafana` by itself: it comes back on a new IP that the services around it don't know.
 
 ## Learn more
 
