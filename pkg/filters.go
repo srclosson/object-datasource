@@ -284,7 +284,7 @@ func replaceToken(model map[string]any, token, fragment string) {
 
 // applyJaegerFilters merges canonical filters into a Jaeger search query's
 // own fields: span.name sets "operation"; status.code=error and any other key
-// with "=" become entries of "tags", a JSON object STRING whose values are all
+// with "=" and a dot (a dotted canonical key; an underscored label is reported not applied) become entries of "tags", a JSON object STRING whose values are all
 // strings (Jaeger 400s on {"error":true}). Jaeger applies only equality, so
 // every other filter is returned as not applied for the caller to report.
 // trace.id/trace_id are skipped silently: the split view opens that trace
@@ -317,6 +317,12 @@ func applyJaegerFilters(model map[string]any, filters []models.Filter) (notAppli
 			tags["error"] = "true"
 			tagsChanged = true
 		default:
+			// Only dotted canonical keys are span tags; an underscored label
+			// (span_kind, k8s_*) matches nothing in Jaeger and would empty the list.
+			if !strings.Contains(f.Key, ".") {
+				notApplied = append(notApplied, f)
+				continue
+			}
 			tags[f.Key] = f.Value
 			tagsChanged = true
 		}

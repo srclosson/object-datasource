@@ -305,18 +305,18 @@ func TestJaegerTagsMerge(t *testing.T) {
 func TestJaegerTagsEscaping(t *testing.T) {
 	model := map[string]any{}
 	v := "a\\b\"c\nd"
-	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "k", Op: "=", Value: v}}); err != nil {
+	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "a.k", Op: "=", Value: v}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := jaegerTags(t, model); got["k"] != v {
-		t.Errorf("round trip = %q", got["k"])
+	if got := jaegerTags(t, model); got["a.k"] != v {
+		t.Errorf("round trip = %q", got["a.k"])
 	}
 }
 
 func TestJaegerLastDuplicateWins(t *testing.T) {
 	model := map[string]any{}
-	_, _ = applyJaegerFilters(model, []models.Filter{{Key: "k", Op: "=", Value: "1"}, {Key: "k", Op: "=", Value: "2"}})
-	if got := jaegerTags(t, model); got["k"] != "2" {
+	_, _ = applyJaegerFilters(model, []models.Filter{{Key: "a.k", Op: "=", Value: "1"}, {Key: "a.k", Op: "=", Value: "2"}})
+	if got := jaegerTags(t, model); got["a.k"] != "2" {
 		t.Errorf("tags = %v", got)
 	}
 }
@@ -349,5 +349,24 @@ func TestJaegerStatusOk(t *testing.T) {
 	na, err := applyJaegerFilters(model, []models.Filter{{Key: "status.code", Op: "=", Value: "ok"}})
 	if err != nil || len(na) != 1 || len(model) != 0 {
 		t.Errorf("na=%v err=%v model=%v", na, err, model)
+	}
+}
+
+func TestJaegerUnderscoredKeyNotApplied(t *testing.T) {
+	model := map[string]any{}
+	na, err := applyJaegerFilters(model, []models.Filter{
+		{Key: "span_kind", Op: "=", Value: "SPAN_KIND_SERVER"},
+		{Key: "http.route", Op: "=", Value: "/x"},
+	})
+	if err != nil || len(na) != 1 || na[0].Key != "span_kind" {
+		t.Fatalf("na=%v err=%v", na, err)
+	}
+	if model["tags"] != `{"http.route":"/x"}` {
+		t.Errorf("tags = %v", model["tags"])
+	}
+	only := map[string]any{}
+	na, err = applyJaegerFilters(only, []models.Filter{{Key: "span_kind", Op: "=", Value: "SPAN_KIND_SERVER"}})
+	if err != nil || len(na) != 1 || len(only) != 0 {
+		t.Errorf("na=%v err=%v model=%v", na, err, only)
 	}
 }
