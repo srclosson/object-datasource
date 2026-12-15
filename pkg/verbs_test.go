@@ -398,3 +398,45 @@ func TestLogVolumeByParsedField(t *testing.T) {
 		t.Errorf("by parsed: without parser should fail")
 	}
 }
+
+func TestParserStageChained(t *testing.T) {
+	for _, kind := range []string{"json", "logfmt"} {
+		oq := models.ObjectQuery{Params: map[string]models.VarValue{"parser": {kind}, "pattern": {"<_> took=<took>"}}}
+		got, err := parserStage(oq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := " | " + kind + ` | pattern "<_> took=<took>" | drop __error__, __error_details__`
+		if got != want {
+			t.Errorf("%s:\n got %s\nwant %s", kind, got, want)
+		}
+	}
+}
+
+func TestParserStageChainedNeedsCapture(t *testing.T) {
+	oq := models.ObjectQuery{Params: map[string]models.VarValue{"parser": {"json"}, "pattern": {"<_> x"}}}
+	if _, err := parserStage(oq); err == nil || !strings.Contains(err.Error(), "named capture") {
+		t.Errorf("want named capture error, got %v", err)
+	}
+}
+
+func TestParserStageJsonNoPattern(t *testing.T) {
+	got, err := parserStage(models.ObjectQuery{Params: map[string]models.VarValue{"parser": {"json"}}})
+	if err != nil || got != " | json | drop __error__, __error_details__" {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+func TestExcludeParam(t *testing.T) {
+	sel, err := logSelector(models.ObjectQuery{
+		Params:  map[string]models.VarValue{"search": {"s"}, "exclude": {`a"b`, "", "c.d"}},
+		Filters: []models.Filter{{Key: "service.name", Op: "=", Value: "x"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ` |~ "(?i)s" !~ "(?i)a\"b" !~ "(?i)c\\.d"`
+	if !strings.HasSuffix(sel, want) {
+		t.Errorf("selector %s does not end with %s", sel, want)
+	}
+}

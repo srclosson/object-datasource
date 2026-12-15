@@ -459,24 +459,29 @@ func strEscape(s string) string {
 func parserStage(oq models.ObjectQuery) (string, error) {
 	kind := first(oq.Params["parser"], "")
 	const drop = " | drop __error__, __error_details__"
+	pattern := first(oq.Params["pattern"], "")
+	needCapture := func() error {
+		for _, m := range patternSlot.FindAllStringSubmatch(pattern, -1) {
+			if m[1] != "_" {
+				return nil
+			}
+		}
+		return fmt.Errorf("parser pattern needs a pattern param with at least one named capture such as <field>")
+	}
 	switch kind {
 	case "":
 		return "", nil
-	case "json":
-		return " | json" + drop, nil
-	case "logfmt":
-		return " | logfmt" + drop, nil
-	case "pattern":
-		pattern := first(oq.Params["pattern"], "")
-		named := false
-		for _, m := range patternSlot.FindAllStringSubmatch(pattern, -1) {
-			if m[1] != "_" {
-				named = true
-				break
-			}
+	case "json", "logfmt":
+		if pattern == "" {
+			return " | " + kind + drop, nil
 		}
-		if !named {
-			return "", fmt.Errorf("parser pattern needs a pattern param with at least one named capture such as <field>")
+		if err := needCapture(); err != nil {
+			return "", err
+		}
+		return " | " + kind + ` | pattern "` + strEscape(pattern) + `"` + drop, nil
+	case "pattern":
+		if err := needCapture(); err != nil {
+			return "", err
 		}
 		return ` | pattern "` + strEscape(pattern) + `"` + drop, nil
 	}
@@ -569,6 +574,11 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 	}
 	if search := first(oq.Params["search"], ""); search != "" {
 		sel += ` |~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(search)) + `"`
+	}
+	for _, ex := range oq.Params["exclude"] {
+		if ex != "" {
+			sel += ` !~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(ex)) + `"`
+		}
 	}
 	return sel, nil
 }
