@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -28,7 +29,7 @@ var lokiDialects = map[string]bool{
 }
 
 // canCompileFilters reports whether canonical filters have meaning for this
-// datasource type. Types outside the map (testdata, jaeger for now, …) are
+// datasource type. Types outside the map (testdata, …; jaeger has its own applyJaegerFilters) are
 // NOT compiled: calls carrying filters to them ignore the filters, at debug
 // log level, rather than corrupting or failing panels that don't need them.
 func canCompileFilters(dsType string) bool {
@@ -279,4 +280,62 @@ func replaceToken(model map[string]any, token, fragment string) {
 		}
 		model[k] = walk(v)
 	}
+}
+
+// applyJaegerFilters merges canonical filters into a Jaeger search query's
+// own fields: span.name sets "operation"; status.code=error and any other key
+// with "=" become entries of "tags", a JSON object STRING whose values are all
+// strings (Jaeger 400s on {"error":true}). Jaeger applies only equality, so
+// every other filter is returned as not applied for the caller to report.
+// trace.id/trace_id are skipped silently: the split view opens that trace
+// directly. For duplicate "=" filters on one key the last wins. Tags are built
+// with a JSON encoder, never by concatenation.
+func applyJaegerFilters(model map[string]any, filters []models.Filter) (notApplied []models.Filter, err error) {
+	tags := map[string]string{}
+	if s, ok := model["tags"].(string); ok && strings.TrimSpace(s) != "" {
+		if err := json.Unmarshal([]byte(s), &tags); err != nil {
+			return nil, fmt.Errorf("the link's tags is not a JSON object of string values: %w", err)
+		}
+	}
+	tagsChanged := false
+	for _, f := range filters {
+		if f.Key == "trace.id" || f.Key == "trace_id" {
+			continue
+		}
+		if f.Op != "=" {
+			notApplied = append(notApplied, f)
+			continue
+		}
+		switch f.Key {
+		case "span.name":
+			model["operation"] = f.Value
+		case "status.code":
+			if f.Value != "error" {
+				notApplied = append(notApplied, f)
+				continue
+			}
+			tags["error"] = "true"
+			tagsChanged = true
+		default:
+			tags[f.Key] = f.Value
+			tagsChanged = true
+		}
+	}
+	if tagsChanged {
+		b, err := json.Marshal(tags)
+		if err != nil {
+			return nil, err
+		}
+		model["tags"] = string(b)
+	}
+	return notApplied, nil
+}
+
+// jaegerNotice is the frame notice text for filters a Jaeger search can't apply.
+func jaegerNotice(notApplied []models.Filter) string {
+	parts := make([]string, len(notApplied))
+	for i, f := range notApplied {
+		parts[i] = f.Key + " " + f.Op + " " + f.Value
+	}
+	return fmt.Sprintf("%d filter(s) can't apply to trace search: %s", len(notApplied), strings.Join(parts, ", "))
 }

@@ -254,3 +254,30 @@ func TestCheckHealth(t *testing.T) {
 		t.Errorf("want an error without a token, got %s", res.Message)
 	}
 }
+
+func TestJaegerLinkFiltersApplied(t *testing.T) {
+	g := newFakeGrafana(t)
+	g.known["jg"] = true
+	links := `{"queryLinks": [{"id": "tr", "name": "svc/Traces", "uid": "jg",
+		"query": {"queryType": "search", "service": "svc", "limit": 100, "datasource": {"uid": "jg", "type": "jaeger"}}}]}`
+	ds := newTestDatasource(t, g.URL+"/", testToken, links)
+	res := runQuery(t, ds, "A", `{"linkId":"tr","name":"svc/Traces","filters":[
+		{"key":"span.name","op":"=","value":"GET /x"},
+		{"key":"status.code","op":"=","value":"error"},
+		{"key":"http.route","op":"!=","value":"/y"},
+		{"key":"trace.id","op":"=","value":"abc"}]}`)
+	if res.Error != nil {
+		t.Fatalf("unexpected error: %v", res.Error)
+	}
+	q := g.requests[0]["queries"].([]any)[0].(map[string]any)
+	if q["operation"] != "GET /x" || q["tags"] != `{"error":"true"}` {
+		t.Errorf("upstream query = %v", q)
+	}
+	if len(res.Frames) != 1 || res.Frames[0].Meta == nil || len(res.Frames[0].Meta.Notices) != 1 {
+		t.Fatalf("want one notice, got %+v", res.Frames[0].Meta)
+	}
+	n := res.Frames[0].Meta.Notices[0]
+	if n.Severity != data.NoticeSeverityInfo || n.Text != "1 filter(s) can't apply to trace search: http.route != /y" {
+		t.Errorf("notice = %+v", n)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -251,5 +252,102 @@ func TestTokenMarkerFlow(t *testing.T) {
 	replaceToken(model, "@@FILTERS@@", "")
 	if strings.Contains(model["expr"].(string), "@@FILTERS@@") {
 		t.Fatal("token survived an empty-fragment replacement")
+	}
+}
+
+func jaegerTags(t *testing.T, model map[string]any) map[string]string {
+	t.Helper()
+	s, ok := model["tags"].(string)
+	if !ok {
+		t.Fatalf("tags is not a string: %#v", model["tags"])
+	}
+	out := map[string]string{}
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		t.Fatalf("tags is not a JSON object of strings: %v (%s)", err, s)
+	}
+	return out
+}
+
+func TestJaegerSpanName(t *testing.T) {
+	model := map[string]any{}
+	na, err := applyJaegerFilters(model, []models.Filter{{Key: "span.name", Op: "=", Value: "GET /x"}})
+	if err != nil || len(na) != 0 {
+		t.Fatalf("na=%v err=%v", na, err)
+	}
+	if model["operation"] != "GET /x" {
+		t.Errorf("operation = %v", model["operation"])
+	}
+}
+
+func TestJaegerErrorStatus(t *testing.T) {
+	model := map[string]any{}
+	na, err := applyJaegerFilters(model, []models.Filter{{Key: "status.code", Op: "=", Value: "error"}})
+	if err != nil || len(na) != 0 {
+		t.Fatalf("na=%v err=%v", na, err)
+	}
+	if got := jaegerTags(t, model); len(got) != 1 || got["error"] != "true" {
+		t.Errorf("tags = %v", got)
+	}
+}
+
+func TestJaegerTagsMerge(t *testing.T) {
+	model := map[string]any{"tags": `{"a":"1"}`}
+	na, err := applyJaegerFilters(model, []models.Filter{{Key: "http.route", Op: "=", Value: `/o"x`}})
+	if err != nil || len(na) != 0 {
+		t.Fatalf("na=%v err=%v", na, err)
+	}
+	got := jaegerTags(t, model)
+	if len(got) != 2 || got["a"] != "1" || got["http.route"] != `/o"x` {
+		t.Errorf("tags = %v", got)
+	}
+}
+
+func TestJaegerTagsEscaping(t *testing.T) {
+	model := map[string]any{}
+	v := "a\\b\"c\nd"
+	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "k", Op: "=", Value: v}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := jaegerTags(t, model); got["k"] != v {
+		t.Errorf("round trip = %q", got["k"])
+	}
+}
+
+func TestJaegerLastDuplicateWins(t *testing.T) {
+	model := map[string]any{}
+	_, _ = applyJaegerFilters(model, []models.Filter{{Key: "k", Op: "=", Value: "1"}, {Key: "k", Op: "=", Value: "2"}})
+	if got := jaegerTags(t, model); got["k"] != "2" {
+		t.Errorf("tags = %v", got)
+	}
+}
+
+func TestJaegerNotApplied(t *testing.T) {
+	model := map[string]any{}
+	fs := []models.Filter{{Key: "http.route", Op: "!=", Value: "/x"}, {Key: "span.name", Op: "=~", Value: "a.*"}}
+	na, err := applyJaegerFilters(model, fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(model) != 0 {
+		t.Errorf("model changed: %v", model)
+	}
+	if len(na) != 2 || na[0] != fs[0] || na[1] != fs[1] {
+		t.Errorf("notApplied = %v", na)
+	}
+}
+
+func TestJaegerTraceIDIgnored(t *testing.T) {
+	model := map[string]any{}
+	na, err := applyJaegerFilters(model, []models.Filter{{Key: "trace.id", Op: "=", Value: "abc"}, {Key: "trace_id", Op: "=", Value: "abc"}})
+	if err != nil || len(na) != 0 || len(model) != 0 {
+		t.Errorf("na=%v err=%v model=%v", na, err, model)
+	}
+}
+
+func TestJaegerStatusOk(t *testing.T) {
+	model := map[string]any{}
+	na, err := applyJaegerFilters(model, []models.Filter{{Key: "status.code", Op: "=", Value: "ok"}})
+	if err != nil || len(na) != 1 || len(model) != 0 {
+		t.Errorf("na=%v err=%v model=%v", na, err, model)
 	}
 }

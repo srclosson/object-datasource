@@ -99,13 +99,18 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	// ${__filters:raw} variable. Both resolve to the compiled fragment under
 	// the same loud rules; a compilable dialect given filters with neither
 	// marker is rejected.
+	// Jaeger is not a marker dialect: its filters merge into the search
+	// query's own fields (below, after interpolation).
+	isJaeger := link.Datasource().Type == "jaeger"
 	fragment, err := compileFilters(link.Datasource().Type, oq.Filters, d.settings.StatusMapping)
 	if err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
 	}
 	varMarker := requireFiltersMarker(model) == nil
 	tokMarker := tokenMarker(model)
-	if len(oq.Filters) > 0 && !canCompileFilters(link.Datasource().Type) {
+	if isJaeger {
+		fragment = ""
+	} else if len(oq.Filters) > 0 && !canCompileFilters(link.Datasource().Type) {
 		fragment = "" // filters have no dialect here; the log below says so
 		backend.Logger.Debug("Filters ignored: this target datasource type has no canonical-filter dialect yet",
 			"link", link.Name, "datasourceType", link.Datasource().Type)
@@ -124,6 +129,13 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	interpolate(model, vars, link.Datasource().Type)
 	if tokMarker != "" {
 		replaceToken(model, tokMarker, fragment)
+	}
+	var jaegerNotApplied []models.Filter
+	if isJaeger && len(oq.Filters) > 0 {
+		jaegerNotApplied, err = applyJaegerFilters(model, oq.Filters)
+		if err != nil {
+			return backend.ErrDataResponse(backend.StatusBadRequest, err.Error())
+		}
 	}
 	md := d.settings.MetadataFor(link)
 	started := time.Now()
@@ -168,6 +180,13 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	}
 	tables, errs := d.labelTables(ctx, orgID, md.LabelLookups, oq.Variables, q.TimeRange)
 	decorate(res.Frames, link.Name, md, tables, errs)
+	if len(jaegerNotApplied) > 0 {
+		for _, f := range res.Frames {
+			if f != nil {
+				f.AppendNotices(data.Notice{Severity: data.NoticeSeverityInfo, Text: jaegerNotice(jaegerNotApplied)})
+			}
+		}
+	}
 	return res
 }
 
