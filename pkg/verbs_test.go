@@ -440,3 +440,23 @@ func TestExcludeParam(t *testing.T) {
 		t.Errorf("selector %s does not end with %s", sel, want)
 	}
 }
+
+// A selection across a line break (a stack trace) must not put a raw newline inside the LogQL string.
+func TestSearchAndExcludeEscapeNewlines(t *testing.T) {
+	for _, param := range []string{"search", "exclude"} {
+		oq := models.ObjectQuery{
+			Params:  map[string]models.VarValue{param: {"at foo\n\tat bar"}},
+			Filters: []models.Filter{{Key: "service.name", Op: "=", Value: "x"}},
+		}
+		sel, err := logSelector(oq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sel, "\n") {
+			t.Fatalf("%s: raw newline in selector %q", param, sel)
+		}
+		if !strings.Contains(sel, `foo\n`+"\t"+`at bar`) {
+			t.Fatalf("%s: newline not escaped as \\n in %q", param, sel)
+		}
+	}
+}

@@ -573,11 +573,11 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 		sel += " | " + p
 	}
 	if search := first(oq.Params["search"], ""); search != "" {
-		sel += ` |~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(search)) + `"`
+		sel += ` |~ "` + strEscape("(?i)"+regexp.QuoteMeta(search)) + `"`
 	}
 	for _, ex := range oq.Params["exclude"] {
 		if ex != "" {
-			sel += ` !~ "` + escapeLiteral("(?i)"+regexp.QuoteMeta(ex)) + `"`
+			sel += ` !~ "` + strEscape("(?i)"+regexp.QuoteMeta(ex)) + `"`
 		}
 	}
 	return sel, nil
