@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/srclosson/object-datasource/pkg/models"
@@ -293,9 +295,11 @@ func replaceToken(model map[string]any, token, fragment string) {
 func applyJaegerFilters(model map[string]any, filters []models.Filter) (notApplied []models.Filter, err error) {
 	tags := map[string]string{}
 	if s, ok := model["tags"].(string); ok && strings.TrimSpace(s) != "" {
-		if err := json.Unmarshal([]byte(s), &tags); err != nil {
-			return nil, fmt.Errorf("the link's tags is not a JSON object of string values: %w", err)
+		parsed, err := parseJaegerTags(s)
+		if err != nil {
+			return nil, fmt.Errorf("the link's tags is not logfmt (key=value ...): %w", err)
 		}
+		tags = parsed
 	}
 	tagsChanged := false
 	for _, f := range filters {
@@ -328,13 +332,89 @@ func applyJaegerFilters(model map[string]any, filters []models.Filter) (notAppli
 		}
 	}
 	if tagsChanged {
-		b, err := json.Marshal(tags)
-		if err != nil {
-			return nil, err
-		}
-		model["tags"] = string(b)
+		model["tags"] = formatJaegerTags(tags)
 	}
 	return notApplied, nil
+}
+
+// formatJaegerTags writes tags the way Grafana's Jaeger datasource reads its
+// `tags` field: logfmt, `key=value` pairs separated by spaces, sorted by key so
+// the query text is stable. A JSON object there is silently ignored by Grafana
+// and the search runs unfiltered.
+func formatJaegerTags(tags map[string]string) string {
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+logfmtValue(tags[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+func logfmtValue(v string) string {
+	if v == "" || strings.ContainsAny(v, " =\"\\") || strings.IndexFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return strconv.Quote(v)
+	}
+	return v
+}
+
+// parseJaegerTags reads a link's stored tags: logfmt, or a JSON object of
+// strings (links written before tags moved to logfmt).
+func parseJaegerTags(s string) (map[string]string, error) {
+	s = strings.TrimSpace(s)
+	out := map[string]string{}
+	if strings.HasPrefix(s, "{") {
+		if err := json.Unmarshal([]byte(s), &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	for i := 0; i < len(s); {
+		for i < len(s) && s[i] == ' ' {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		eq := strings.IndexByte(s[i:], '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("expected key=value at %q", s[i:])
+		}
+		key := s[i : i+eq]
+		if strings.ContainsAny(key, " \"") {
+			return nil, fmt.Errorf("bad key %q", key)
+		}
+		i += eq + 1
+		if i < len(s) && s[i] == '"' {
+			end := i + 1
+			for end < len(s) && s[end] != '"' {
+				if s[end] == '\\' {
+					end++
+				}
+				end++
+			}
+			if end >= len(s) {
+				return nil, fmt.Errorf("unterminated quote in %q", s[i:])
+			}
+			v, err := strconv.Unquote(s[i : end+1])
+			if err != nil {
+				return nil, err
+			}
+			out[key] = v
+			i = end + 1
+		} else {
+			end := strings.IndexByte(s[i:], ' ')
+			if end < 0 {
+				end = len(s) - i
+			}
+			out[key] = s[i : i+end]
+			i += end
+		}
+	}
+	return out, nil
 }
 
 // jaegerNotice is the frame notice text for filters a Jaeger search can't apply.

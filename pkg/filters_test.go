@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -261,11 +260,44 @@ func jaegerTags(t *testing.T, model map[string]any) map[string]string {
 	if !ok {
 		t.Fatalf("tags is not a string: %#v", model["tags"])
 	}
-	out := map[string]string{}
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
-		t.Fatalf("tags is not a JSON object of strings: %v (%s)", err, s)
+	out, err := parseJaegerTags(s)
+	if err != nil {
+		t.Fatalf("tags is not logfmt: %v (%s)", err, s)
 	}
 	return out
+}
+
+// Grafana's Jaeger datasource reads `tags` as logfmt (its Tags box); a JSON
+// object is silently ignored and the search runs unfiltered.
+func TestJaegerErrorStatusIsLogfmt(t *testing.T) {
+	model := map[string]any{}
+	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "status.code", Op: "=", Value: "error"}}); err != nil {
+		t.Fatal(err)
+	}
+	if model["tags"] != "error=true" {
+		t.Errorf("tags = %q, want error=true", model["tags"])
+	}
+}
+
+func TestJaegerTagsQuoting(t *testing.T) {
+	model := map[string]any{}
+	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "http.route", Op: "=", Value: "/a b"}, {Key: "a.k", Op: "=", Value: "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if model["tags"] != `a.k=x http.route="/a b"` {
+		t.Errorf("tags = %q", model["tags"])
+	}
+}
+
+func TestJaegerExistingLogfmtTagsMerge(t *testing.T) {
+	model := map[string]any{"tags": `a=1 b="two words"`}
+	if _, err := applyJaegerFilters(model, []models.Filter{{Key: "status.code", Op: "=", Value: "error"}}); err != nil {
+		t.Fatal(err)
+	}
+	got := jaegerTags(t, model)
+	if len(got) != 3 || got["a"] != "1" || got["b"] != "two words" || got["error"] != "true" {
+		t.Errorf("tags = %v", got)
+	}
 }
 
 func TestJaegerSpanName(t *testing.T) {
@@ -361,7 +393,7 @@ func TestJaegerUnderscoredKeyNotApplied(t *testing.T) {
 	if err != nil || len(na) != 1 || na[0].Key != "span_kind" {
 		t.Fatalf("na=%v err=%v", na, err)
 	}
-	if model["tags"] != `{"http.route":"/x"}` {
+	if model["tags"] != `http.route=/x` {
 		t.Errorf("tags = %v", model["tags"])
 	}
 	only := map[string]any{}

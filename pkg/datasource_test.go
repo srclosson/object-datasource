@@ -270,7 +270,7 @@ func TestJaegerLinkFiltersApplied(t *testing.T) {
 		t.Fatalf("unexpected error: %v", res.Error)
 	}
 	q := g.requests[0]["queries"].([]any)[0].(map[string]any)
-	if q["operation"] != "GET /x" || q["tags"] != `{"error":"true"}` {
+	if q["operation"] != "GET /x" || q["tags"] != "error=true" {
 		t.Errorf("upstream query = %v", q)
 	}
 	if len(res.Frames) != 1 || res.Frames[0].Meta == nil || len(res.Frames[0].Meta.Notices) != 1 {
