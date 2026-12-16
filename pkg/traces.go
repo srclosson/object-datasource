@@ -198,11 +198,11 @@ func (d *Datasource) searchTraces(ctx context.Context, orgID int64, jaegerUID st
 		endSpan(asp, err)
 		return got, err
 	}
-	fetched, partial, err := fetchTraces(ctx, st.MaxTraceSpan, misses, fetchSpans, stats)
+	now := time.Now()
+	fetched, partial, err := fetchTraces(ctx, st.MaxTraceSpan, misses, now, fetchSpans, stats)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
 	for id, t := range fetched {
 		d.traces.put(ctx, orgID, jaegerUID, t, partial[id], now)
 	}
@@ -231,16 +231,22 @@ func (d *Datasource) searchTraces(ctx context.Context, orgID int64, jaegerUID st
 // fetchTraces fetches the missed traces in their first window, then refetches each suspect
 // one with its window widened (step 1, then step 2 from step 1's window), then unbounded.
 // Only suspect ids go into each refetch; traces still orphaned at the end are partial.
-func fetchTraces(ctx context.Context, maxSpan time.Duration, misses []indexRow,
+// A trace whose only missing parent is its earliest span's widens Before only, and if the
+// parent is still missing after step 2 it is a remote root: complete, never fetched unbounded.
+// A trace still in progress (index lastSeen within finishedAge of now) never goes unbounded;
+// if still suspect after step 2 it is returned as partial.
+func fetchTraces(ctx context.Context, maxSpan time.Duration, misses []indexRow, now time.Time,
 	fetch func([]string, spanWindow) (map[string]assembledTrace, error), stats *traceSearchStats) (map[string]assembledTrace, map[string]bool, error) {
 	out, partial := map[string]assembledTrace{}, map[string]bool{}
 	if len(misses) == 0 {
 		return out, partial, nil
 	}
 	ids := make([]string, len(misses))
+	inProgress := map[string]bool{}
 	first, last := misses[0].first, misses[0].last
 	for i, r := range misses {
 		ids[i] = r.id
+		inProgress[r.id] = now.Sub(r.last) < finishedAge
 		if r.first.Before(first) {
 			first = r.first
 		}
@@ -248,21 +254,34 @@ func fetchTraces(ctx context.Context, maxSpan time.Duration, misses []indexRow,
 			last = r.last
 		}
 	}
+	type pending struct {
+		w        spanWindow
+		s        suspicion
+		rootOnly bool // only the earliest span's parent is missing
+	}
+	// check is a fetched trace's state after a fetch in w: nil when complete
+	check := func(t assembledTrace, w spanWindow) *pending {
+		s, root := suspect(t, w), rootParentMissing(t)
+		if s != (suspicion{}) {
+			s.Before = s.Before || root
+			return &pending{w, s, false}
+		}
+		if root {
+			return &pending{w, suspicion{Before: true}, true}
+		}
+		return nil
+	}
 	w := firstWindow(first, last, maxSpan)
 	got, err := fetch(ids, w)
 	if err != nil {
 		return nil, nil, err
 	}
-	type pending struct {
-		w spanWindow
-		s suspicion
-	}
 	suspects := map[string]pending{}
 	for _, id := range ids {
 		if t, ok := got[id]; ok {
 			out[id] = t
-			if s := suspect(t, w); s != (suspicion{}) {
-				suspects[id] = pending{w, s}
+			if p := check(t, w); p != nil {
+				suspects[id] = *p
 			}
 		}
 	}
@@ -302,21 +321,26 @@ func fetchTraces(ctx context.Context, maxSpan time.Duration, misses []indexRow,
 				if t, ok := got[id]; ok {
 					out[id] = t
 				}
-				if s := suspect(out[id], nw); s != (suspicion{}) {
-					next[id] = pending{nw, s}
+				if p := check(out[id], nw); p != nil {
+					next[id] = *p
 				}
 			}
 		}
 		suspects = next
 	}
-	if len(suspects) == 0 {
-		return out, partial, nil
-	}
 	var rest []string
 	for _, id := range ids {
-		if _, ok := suspects[id]; ok {
+		p, ok := suspects[id]
+		switch {
+		case !ok || p.rootOnly: // complete, or a remote root
+		case inProgress[id]:
+			partial[id] = true
+		default:
 			rest = append(rest, id)
 		}
+	}
+	if len(rest) == 0 {
+		return out, partial, nil
 	}
 	stats.unbounded = len(rest)
 	spanWindowWidened.WithLabelValues("unbounded").Add(float64(len(rest)))
@@ -332,6 +356,28 @@ func fetchTraces(ctx context.Context, maxSpan time.Duration, misses []indexRow,
 		}
 	}
 	return out, partial, nil
+}
+
+// rootParentMissing reports whether the earliest span (first in slice order among equal
+// starts, as suspect picks it) has a CHILD_OF parent that isn't among the trace's spans
+func rootParentMissing(t assembledTrace) bool {
+	earliest := -1
+	have := make(map[uint64]bool, len(t.Spans))
+	for i, sp := range t.Spans {
+		have[uint64(sp.SpanID)] = true
+		if earliest < 0 || sp.StartTime.Before(t.Spans[earliest].StartTime) {
+			earliest = i
+		}
+	}
+	if earliest < 0 {
+		return false
+	}
+	for _, r := range t.Spans[earliest].References {
+		if r.RefType == model.ChildOf && !have[uint64(r.SpanID)] {
+			return true
+		}
+	}
+	return false
 }
 
 // assembleRows decodes a spans answer into traces keyed by its traceID column, which holds the

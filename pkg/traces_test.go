@@ -510,3 +510,87 @@ func TestFieldTime(t *testing.T) {
 		t.Error("string read as a time")
 	}
 }
+
+// assertBounded checks the spans SQL count and that none of it is unbounded
+func assertBounded(t *testing.T, ch *fakeCH, minN, maxN int) {
+	t.Helper()
+	spans := ch.recorded(false)
+	if len(spans) < minN || len(spans) > maxN {
+		t.Errorf("want %d..%d spans SQLs, got %d: %v", minN, maxN, len(spans), spans)
+	}
+	for _, s := range spans {
+		if !strings.Contains(s, "timestamp >=") {
+			t.Errorf("unbounded fetch: %s", s)
+		}
+	}
+}
+
+func isCached(t *testing.T, ds *Datasource, id string) bool {
+	t.Helper()
+	got, err := ds.traces.get(context.Background(), 2, "jg", []string{id})
+	noErr(t, err)
+	_, ok := got[id]
+	return ok
+}
+
+func TestTraceSearchWidensLongTraceSingleChild(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	base := testBase()
+	// The root began 20 min before the window (L is 15m) and has one child, inside it: the
+	// child is the earliest span fetched, so only its missing parent shows the cut
+	id := ch.addTrace(t, model.NewTraceID(1, 10), "checkout",
+		tspan{id: 1, start: base.Add(-20 * time.Minute), dur: 21 * time.Minute},
+		tspan{id: 2, parent: 1, start: base.Add(time.Minute), dur: time.Second})
+	ch.setIndex(fakeIndexRow{id, "checkout", base.Add(time.Minute), base.Add(time.Minute)})
+	_, _, traces := traceRows(t, runTraceSearch(t, ds, base, base.Add(10*time.Minute), traceQuery("jg", "checkout")))
+	if len(traces) != 1 {
+		t.Fatalf("traces = %v", traces)
+	}
+	if _, n := traceSpanCount(t, traces[0]); n != 2 {
+		t.Errorf("want both spans, got %d", n)
+	}
+	assertBounded(t, ch, 2, 3)
+	if !isCached(t, ds, id) {
+		t.Error("complete trace wasn't cached")
+	}
+}
+
+func TestTraceSearchRemoteRootNoUnbounded(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	base := testBase()
+	// The root's parent lives in another system and is never stored
+	id := ch.addTrace(t, model.NewTraceID(1, 11), "checkout",
+		tspan{id: 1, parent: 99, start: base.Add(time.Minute), dur: 2 * time.Second},
+		tspan{id: 2, parent: 1, start: base.Add(time.Minute + time.Second), dur: time.Second})
+	ch.setIndex(fakeIndexRow{id, "checkout", base.Add(time.Minute), base.Add(time.Minute + time.Second)})
+	_, _, traces := traceRows(t, runTraceSearch(t, ds, base, base.Add(10*time.Minute), traceQuery("jg", "checkout")))
+	if len(traces) != 1 {
+		t.Fatalf("traces = %v", traces)
+	}
+	assertBounded(t, ch, 3, 3) // the first fetch and both widen steps
+	if !isCached(t, ds, id) {
+		t.Error("a remote root is complete and should be cached")
+	}
+}
+
+func TestTraceSearchInProgressNoUnbounded(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	now := time.Now().Truncate(time.Second)
+	// Still running: lastSeen a minute ago, and its middle span's parent is missing
+	id := ch.addTrace(t, model.NewTraceID(1, 12), "checkout",
+		tspan{id: 1, start: now.Add(-3 * time.Minute), dur: 3 * time.Minute},
+		tspan{id: 2, parent: 98, start: now.Add(-2 * time.Minute), dur: time.Second},
+		tspan{id: 3, parent: 2, start: now.Add(-time.Minute), dur: time.Second})
+	ch.setIndex(fakeIndexRow{id, "checkout", now.Add(-3 * time.Minute), now.Add(-time.Minute)})
+	_, _, traces := traceRows(t, runTraceSearch(t, ds, now.Add(-10*time.Minute), now, traceQuery("jg", "checkout")))
+	if len(traces) != 1 {
+		t.Fatalf("traces = %v", traces)
+	}
+	if _, n := traceSpanCount(t, traces[0]); n != 3 {
+		t.Errorf("want the 3 spans there are, got %d", n)
+	}
+	assertBounded(t, ch, 3, 3)
+	if isCached(t, ds, id) {
+		t.Error("an in-progress trace was cached")
+	}
+}

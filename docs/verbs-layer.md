@@ -108,7 +108,12 @@ errors are passed through (502).
    a span whose parent is missing) is refetched with its window doubled
    on the suspect side(s), then doubled again, then unbounded. Only the
    suspect ids go into each refetch. A trace still missing a parent after
-   the unbounded fetch is returned but not cached.
+   the unbounded fetch is returned but not cached. Two exceptions skip the
+   unbounded fetch: a trace whose only missing parent is its earliest
+   span's widens on the Before side only, and is a remote root (complete)
+   if the parent is still missing after the second doubling; a trace still
+   in progress (index `lastSeen` within 5 minutes of now) that is still
+   suspect after the second doubling is returned as it is, not cached.
 6. Every complete trace quiet for 5 minutes is put in the trace cache.
 
 **Telemetry.** Histogram `grafana_object_datasource_trace_search_seconds`
