@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -93,7 +94,10 @@ func TestAssembleMatchesJaegerShape(t *testing.T) {
 	other := *parent
 	other.TraceID = model.NewTraceID(0, 7)
 
-	got := assemble([]*model.Span{parent, &child, &other})
+	got, err := assemble([]*model.Span{parent, &child, &other})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 2 {
 		t.Fatalf("traces = %d", len(got))
 	}
@@ -177,14 +181,58 @@ func TestAssembleMatchesJaegerShape(t *testing.T) {
 }
 
 func TestAssembleEmptyAndFollowsFrom(t *testing.T) {
-	if got := assemble(nil); len(got) != 0 {
+	if got, err := assemble(nil); err != nil || len(got) != 0 {
 		t.Errorf("got %v", got)
 	}
 	s, _ := decodeSpan("json", fixture(t, "span_json.txt"))
 	s.References[0].RefType = model.FollowsFrom
 	s.Process = nil // a span without a process still gets a valid processID
-	got := assemble([]*model.Span{s})
+	got, err := assemble([]*model.Span{s})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(string(got[0].JSON), `"FOLLOWS_FROM"`) || !strings.Contains(string(got[0].JSON), `"processes"`) {
 		t.Errorf("json = %s", got[0].JSON)
+	}
+}
+
+func TestAssembleNonFiniteFloats(t *testing.T) {
+	s, _ := decodeSpan("json", fixture(t, "span_json.txt"))
+	s.Tags = append(s.Tags, model.Float64("x", math.NaN()), model.Float64("y", math.Inf(-1)), model.Float64("z", math.Inf(1)),
+		model.KeyValue{Key: "w", VType: model.ValueType(99), VStr: "odd"})
+	s.Logs = []model.Log{{Timestamp: s.StartTime, Fields: []model.KeyValue{model.Float64("x", math.NaN())}}}
+	got, err := assemble([]*model.Span{s})
+	if err != nil || len(got) != 1 || got[0].JSON == nil {
+		t.Fatalf("err=%v got=%v", err, got)
+	}
+	var out struct {
+		Spans []struct {
+			Tags []struct {
+				Key, Type string
+				Value     any
+			}
+			Logs []struct {
+				Fields []struct {
+					Type  string
+					Value any
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(got[0].JSON, &out); err != nil {
+		t.Fatal(err)
+	}
+	tags := out.Spans[0].Tags
+	want := map[string]string{"x": "NaN", "y": "-Inf", "z": "+Inf"}
+	for _, tg := range tags[1:4] {
+		if tg.Type != "string" || tg.Value != want[tg.Key] {
+			t.Errorf("tag = %+v", tg)
+		}
+	}
+	if tags[4].Type != "string" || tags[4].Value == nil {
+		t.Errorf("unknown type tag = %+v", tags[4])
+	}
+	if f := out.Spans[0].Logs[0].Fields[0]; f.Type != "string" || f.Value != "NaN" {
+		t.Errorf("log field = %+v", f)
 	}
 }

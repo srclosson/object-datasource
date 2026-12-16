@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ func decodeSpan(encoding string, raw string) (*model.Span, error) {
 
 // assemble groups spans by trace id, in order of first appearance. The spans of a trace are copies
 // (the inputs may be shared with a cache), sorted by start time, with ProcessID set.
-func assemble(spans []*model.Span) []assembledTrace {
+func assemble(spans []*model.Span) ([]assembledTrace, error) {
 	var order []model.TraceID
 	byTrace := map[model.TraceID][]*model.Span{}
 	for _, s := range spans {
@@ -60,12 +61,16 @@ func assemble(spans []*model.Span) []assembledTrace {
 	}
 	out := make([]assembledTrace, 0, len(order))
 	for _, id := range order {
-		out = append(out, assembleTrace(id, byTrace[id]))
+		t, err := assembleTrace(id, byTrace[id])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
 	}
-	return out
+	return out, nil
 }
 
-func assembleTrace(id model.TraceID, in []*model.Span) assembledTrace {
+func assembleTrace(id model.TraceID, in []*model.Span) (assembledTrace, error) {
 	spans := make([]*model.Span, len(in))
 	for i, s := range in {
 		c := *s
@@ -100,8 +105,11 @@ func assembleTrace(id model.TraceID, in []*model.Span) assembledTrace {
 		}
 	}
 	tid := id.String()
-	b, _ := json.Marshal(jaegerTrace{TraceID: tid, Spans: jspans, Processes: processes})
-	return assembledTrace{TraceID: tid, Spans: spans, JSON: b, Start: start, End: end}
+	b, err := json.Marshal(jaegerTrace{TraceID: tid, Spans: jspans, Processes: processes})
+	if err != nil {
+		return assembledTrace{}, fmt.Errorf("marshal trace %s: %w", tid, err)
+	}
+	return assembledTrace{TraceID: tid, Spans: spans, JSON: b, Start: start, End: end}, nil
 }
 
 func processKey(p *model.Process) string {
@@ -196,7 +204,31 @@ func toJaegerSpan(s *model.Span) jaegerSpan {
 func toJaegerTags(kvs []model.KeyValue) []jaegerTag {
 	out := make([]jaegerTag, len(kvs))
 	for i := range kvs {
-		out[i] = jaegerTag{Key: kvs[i].Key, Type: strings.ToLower(kvs[i].VType.String()), Value: kvs[i].Value()}
+		out[i] = toJaegerTag(&kvs[i])
 	}
 	return out
+}
+
+// toJaegerTag keeps every tag marshalable: non-finite floats and unknown value types become strings.
+func toJaegerTag(kv *model.KeyValue) jaegerTag {
+	t := jaegerTag{Key: kv.Key, Type: strings.ToLower(kv.VType.String()), Value: nil}
+	switch kv.VType {
+	case model.StringType, model.BoolType, model.Int64Type, model.BinaryType:
+		t.Value = kv.Value()
+	case model.Float64Type:
+		f := kv.Float64()
+		switch {
+		case math.IsNaN(f):
+			t.Type, t.Value = "string", "NaN"
+		case math.IsInf(f, 1):
+			t.Type, t.Value = "string", "+Inf"
+		case math.IsInf(f, -1):
+			t.Type, t.Value = "string", "-Inf"
+		default:
+			t.Value = f
+		}
+	default:
+		t.Type, t.Value = "string", kv.AsString()
+	}
+	return t
 }
