@@ -31,8 +31,9 @@ func ceilSecond(t time.Time) time.Time {
 	return f.Add(time.Second)
 }
 
-// suspect reports whether t may have been cut by w. An unbounded (zero)
-// window never sets Before or After.
+// suspect reports whether t may have been cut by w. After is also set when a
+// span ends later than w.To-edgeSlack, since its children may start past To.
+// An unbounded (zero) window never sets Before or After.
 func suspect(t assembledTrace, w spanWindow) suspicion {
 	var s suspicion
 	have := make(map[uint64]bool, len(t.Spans))
@@ -42,6 +43,9 @@ func suspect(t assembledTrace, w spanWindow) suspicion {
 			s.Before = true
 		}
 		if !w.To.IsZero() && w.To.Sub(sp.StartTime) < edgeSlack {
+			s.After = true
+		}
+		if !w.To.IsZero() && w.To.Sub(sp.StartTime.Add(sp.Duration)) < edgeSlack {
 			s.After = true
 		}
 	}

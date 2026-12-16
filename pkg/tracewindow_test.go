@@ -17,6 +17,12 @@ func wspan(id uint64, start time.Time, parent uint64) *model.Span {
 	return s
 }
 
+func longSpan(id uint64, start time.Time, d time.Duration) *model.Span {
+	s := wspan(id, start, 0)
+	s.Duration = d
+	return s
+}
+
 func TestSuspect(t *testing.T) {
 	w := spanWindow{From: winBase, To: winBase.Add(time.Hour)}
 	mid := winBase.Add(30 * time.Minute)
@@ -37,6 +43,10 @@ func TestSuspect(t *testing.T) {
 		{"root remote parent", []*model.Span{wspan(1, mid, 55), wspan(2, mid.Add(time.Second), 1)}, w, suspicion{}},
 		{"root and middle missing", []*model.Span{wspan(1, mid, 55), wspan(2, mid.Add(time.Second), 77)}, w, suspicion{Orphan: true}},
 		{"follows-from ignored", []*model.Span{wspan(1, mid, 0), follows}, w, suspicion{}},
+		{"parent runs past To", []*model.Span{longSpan(1, mid, 31*time.Minute), wspan(2, mid.Add(time.Second), 1)}, w, suspicion{After: true}},
+		{"tie earliest, second orphan", []*model.Span{wspan(1, mid, 0), wspan(2, mid, 77)}, w, suspicion{Orphan: true}},
+		{"empty trace", nil, w, suspicion{}},
+		{"exactly edgeSlack after From", []*model.Span{wspan(1, winBase.Add(edgeSlack), 0)}, w, suspicion{}},
 		{"unbounded never edge", []*model.Span{wspan(1, winBase, 0)}, spanWindow{}, suspicion{}},
 	}
 	for _, c := range cases {
