@@ -40,9 +40,12 @@ type store interface {
 	Describe() string
 }
 
-func newStore(s models.CacheSettings) store {
+func newStore(s models.CacheSettings) store { return newStoreWithLimit(s, memoryLimit) }
+
+// newStoreWithLimit is newStore with the in-memory store's size bound chosen by the caller
+func newStoreWithLimit(s models.CacheSettings, limit int) store {
 	if s.RedisAddress == "" {
-		return &memoryStore{entries: map[string]memoryEntry{}}
+		return &memoryStore{entries: map[string]memoryEntry{}, limit: limit}
 	}
 	return &redisStore{
 		address: s.RedisAddress,
@@ -75,6 +78,14 @@ type memoryStore struct {
 	mu      sync.Mutex
 	entries map[string]memoryEntry
 	size    int
+	limit   int // bytes held at most; zero means memoryLimit
+}
+
+func (m *memoryStore) max() int {
+	if m.limit > 0 {
+		return m.limit
+	}
+	return memoryLimit
 }
 
 type memoryEntry struct {
@@ -93,7 +104,8 @@ func (m *memoryStore) Get(_ context.Context, key string) ([]byte, bool, error) {
 }
 
 func (m *memoryStore) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
-	if len(value) > memoryLimit/4 {
+	limit := m.max()
+	if len(value) > limit/4 {
 		return nil // too big to be worth holding
 	}
 	m.mu.Lock()
@@ -104,7 +116,7 @@ func (m *memoryStore) Set(_ context.Context, key string, value []byte, ttl time.
 		delete(m.entries, key)
 	}
 	// Make room: expired entries first, then whichever expire soonest
-	for m.size+len(value) > memoryLimit && len(m.entries) > 0 {
+	for m.size+len(value) > limit && len(m.entries) > 0 {
 		var victim string
 		var soonest time.Time
 		for k, e := range m.entries {

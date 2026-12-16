@@ -29,6 +29,7 @@ type Datasource struct {
 	grafana  grafanaAPI
 	lookups  lookupCache
 	cache    *queryCache
+	traces   *traceCache
 	usage    *usageEmitter
 }
 
@@ -43,6 +44,7 @@ func NewDatasource(_ context.Context, s backend.DataSourceInstanceSettings) (ins
 		settings: settings,
 		grafana:  grafanaAPI{client: newHTTPClient(), settings: settings},
 		cache:    &queryCache{store: newStore(settings.Cache)},
+		traces:   newTraceCache(settings.Cache),
 		usage:    newUsageEmitter(settings.UsageEventsLokiPush),
 	}, nil
 }
@@ -50,6 +52,7 @@ func NewDatasource(_ context.Context, s backend.DataSourceInstanceSettings) (ins
 // Dispose is called before a new instance replaces this one
 func (d *Datasource) Dispose() {
 	_ = d.cache.store.Close()
+	_ = d.traces.store.Close()
 }
 
 // QueryData runs each query's link concurrently and returns the responses by RefID
