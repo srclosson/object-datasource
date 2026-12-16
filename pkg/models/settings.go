@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -60,6 +61,75 @@ type jsonData struct {
 	// a log stream to Loki's push API (in-cluster, no credentials), making
 	// them queryable in dashboards and Aiden.
 	UsageEventsLokiPush string `json:"usageEventsLokiPush,omitempty"`
+	// TraceStores maps a Jaeger datasource uid to the ClickHouse tables that
+	// hold its traces, for the traceSearch verb
+	TraceStores map[string]traceStoreJSON `json:"traceStores,omitempty"`
+}
+
+// traceStoreJSON is a TraceStore as written in the settings
+type traceStoreJSON struct {
+	TraceStore
+	MaxTraceSpan string `json:"maxTraceSpan,omitempty"`
+}
+
+// TraceStore is where a Jaeger datasource's traces live in ClickHouse
+type TraceStore struct {
+	// ClickHouseUID is the Grafana ClickHouse datasource the SQL runs through
+	ClickHouseUID string `json:"clickhouseUid"`
+	Database      string `json:"database"`
+	// IndexTable defaults to DefaultTraceIndexTable
+	IndexTable string `json:"indexTable"`
+	// SpansTable defaults to DefaultTraceSpansTable
+	SpansTable string `json:"spansTable"`
+	// Encoding of the span model column: "json" (default) or "protobuf"
+	Encoding string `json:"encoding"`
+	// MaxTraceSpan is the longest a trace is expected to run, parsed from
+	// "maxTraceSpan". Defaults to DefaultMaxTraceSpan.
+	MaxTraceSpan time.Duration `json:"-"`
+}
+
+// Defaults for a TraceStore
+const (
+	DefaultTraceIndexTable = "jaeger_index_local"
+	DefaultTraceSpansTable = "jaeger_spans_local"
+	DefaultMaxTraceSpan    = 15 * time.Minute
+)
+
+// tableName is what a table name may look like: it goes into SQL unquoted
+var tableName = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+
+func (j traceStoreJSON) load() (TraceStore, error) {
+	ts := j.TraceStore
+	if strings.TrimSpace(ts.ClickHouseUID) == "" {
+		return ts, fmt.Errorf("clickhouseUid is required")
+	}
+	if ts.IndexTable == "" {
+		ts.IndexTable = DefaultTraceIndexTable
+	}
+	if ts.SpansTable == "" {
+		ts.SpansTable = DefaultTraceSpansTable
+	}
+	for _, name := range []string{ts.IndexTable, ts.SpansTable} {
+		if !tableName.MatchString(name) {
+			return ts, fmt.Errorf("table name %q may only use letters, digits, '_' and '.'", name)
+		}
+	}
+	switch ts.Encoding {
+	case "":
+		ts.Encoding = "json"
+	case "json", "protobuf":
+	default:
+		return ts, fmt.Errorf("encoding %q must be json or protobuf", ts.Encoding)
+	}
+	ts.MaxTraceSpan = DefaultMaxTraceSpan
+	if j.MaxTraceSpan != "" {
+		d, err := time.ParseDuration(j.MaxTraceSpan)
+		if err != nil || d <= 0 {
+			return ts, fmt.Errorf("maxTraceSpan %q must be a positive duration such as 15m", j.MaxTraceSpan)
+		}
+		ts.MaxTraceSpan = d
+	}
+	return ts, nil
 }
 
 // CacheSettings configure the query cache
@@ -96,6 +166,8 @@ type Settings struct {
 	UsageEvents bool
 	// UsageEventsLokiPush is Loki's push endpoint for the same events
 	UsageEventsLokiPush string
+	// TraceStores is where each Jaeger datasource's traces live, by its uid
+	TraceStores map[string]TraceStore
 }
 
 // LoadSettings reads Settings from the datasource configuration
@@ -116,6 +188,16 @@ func LoadSettings(config backend.DataSourceInstanceSettings) (*Settings, error) 
 		UsageEvents:         jd.UsageEvents,
 		UsageEventsLokiPush: jd.UsageEventsLokiPush,
 	}
+	for uid, raw := range jd.TraceStores {
+		ts, err := raw.load()
+		if err != nil {
+			return nil, fmt.Errorf("traceStores %q: %w", uid, err)
+		}
+		if settings.TraceStores == nil {
+			settings.TraceStores = map[string]TraceStore{}
+		}
+		settings.TraceStores[uid] = ts
+	}
 	settings.Cache.RedisAddress = strings.TrimSpace(settings.Cache.RedisAddress)
 	settings.Cache.RedisPassword = config.DecryptedSecureJSONData["redisPassword"]
 	return settings, nil
@@ -135,6 +217,12 @@ func (s *Settings) CacheTTL(md Metadata) time.Duration {
 		return 0
 	}
 	return time.Duration(ttl) * time.Second
+}
+
+// TraceStore is the trace store of this Jaeger datasource, if one is configured
+func (s *Settings) TraceStore(jaegerUID string) (TraceStore, bool) {
+	ts, ok := s.TraceStores[jaegerUID]
+	return ts, ok
 }
 
 // FindLink returns the query link with this id, or failing that, this name
