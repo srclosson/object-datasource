@@ -845,8 +845,8 @@ func TestTraceSearchIndexRecentSliceFirst(t *testing.T) {
 		t.Fatalf("ids = %v (services %v), want %v", ids, services, want)
 	}
 	idx := ch.indexSQLs()
-	if len(idx) != 2 {
-		t.Fatalf("index SQLs = %d, want 2: %v", len(idx), idx)
+	if len(idx) != 3 {
+		t.Fatalf("index SQLs = %d, want 3 (15 min, 2 h, whole window): %v", len(idx), idx)
 	}
 	f0, _ := sqlBounds(idx[0])
 	if got := to.Unix() - f0; got > int64((15*time.Minute).Seconds())+60 {
@@ -855,8 +855,54 @@ func TestTraceSearchIndexRecentSliceFirst(t *testing.T) {
 	if !strings.Contains(idx[0], "service IN ('busy', 'quiet')") {
 		t.Errorf("first index SQL misses a service: %s", idx[0])
 	}
-	if f1, _ := sqlBounds(idx[1]); f1 > from.Unix() || !strings.Contains(idx[1], "service IN ('quiet')") {
-		t.Errorf("second index SQL = %s, want the whole window for quiet only", idx[1])
+	if f1, _ := sqlBounds(idx[1]); to.Unix()-f1 > int64((2*time.Hour).Seconds())+60 || !strings.Contains(idx[1], "service IN ('quiet')") {
+		t.Errorf("second index SQL = %s, want the newest 2 hours for quiet only", idx[1])
+	}
+	if f2, _ := sqlBounds(idx[2]); f2 > from.Unix() || !strings.Contains(idx[2], "service IN ('quiet')") {
+		t.Errorf("third index SQL = %s, want the whole window for quiet only", idx[2])
+	}
+}
+
+// A service that fills its list within 2 hours stops there; only the rest search the whole window.
+func TestTraceSearchIndexTwoHourStep(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	from := to.Add(-24 * time.Hour)
+	add := func(n uint64, service string, at time.Time) string {
+		id := ch.addTrace(t, model.NewTraceID(0, n), service, tspan{id: n, start: at, dur: time.Second})
+		ch.index = append(ch.index, fakeIndexRow{id: id, service: service, first: at, last: at.Add(time.Second)})
+		return id
+	}
+	b1 := add(1, "busy", to.Add(-1*time.Minute))
+	m1 := add(2, "mid", to.Add(-30*time.Minute))
+	add(3, "mid", to.Add(-10*time.Hour)) // beyond the mid list: never listed
+	q1 := add(4, "quiet", to.Add(-20*time.Hour))
+	ids, services, _ := traceRows(t, runTraceSearch(t, ds, from, to, limitQuery("jg", 1, "busy", "mid", "quiet")))
+	if want := []string{b1, m1, q1}; strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("ids = %v (services %v), want %v", ids, services, want)
+	}
+	idx := ch.indexSQLs()
+	if len(idx) != 3 {
+		t.Fatalf("index SQLs = %d, want 3: %v", len(idx), idx)
+	}
+	if !strings.Contains(idx[1], "service IN ('mid', 'quiet')") || !strings.Contains(idx[2], "service IN ('quiet')") {
+		t.Errorf("steps searched the wrong services:\n%s\n%s", idx[1], idx[2])
+	}
+}
+
+// A 3-hour window skips the 2-hour step (it would cover most of the window anyway).
+func TestTraceSearchIndexMidWindowSkipsTwoHourStep(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	at := to.Add(-150 * time.Minute)
+	id := ch.addTrace(t, model.NewTraceID(0, 7), "quiet", tspan{id: 7, start: at, dur: time.Second})
+	ch.index = append(ch.index, fakeIndexRow{id: id, service: "quiet", first: at, last: at.Add(time.Second)})
+	ids, _, _ := traceRows(t, runTraceSearch(t, ds, to.Add(-3*time.Hour), to, limitQuery("jg", 5, "quiet")))
+	if len(ids) != 1 {
+		t.Fatalf("ids = %v, want 1", ids)
+	}
+	if n := len(ch.indexSQLs()); n != 2 {
+		t.Fatalf("index SQLs = %d, want 2 (15 min, whole window)", n)
 	}
 }
 

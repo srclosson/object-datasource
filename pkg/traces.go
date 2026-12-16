@@ -433,64 +433,66 @@ func assembleRows(encoding string, frames data.Frames) (map[string]assembledTrac
 }
 
 // readIndex reads the index answer by column name
-// indexSlice is the newest part of a long window the index is searched in first. A busy service
-// fills its list there, so the index never groups a whole day of its spans; only services still
-// short of the limit are searched again over the whole window (as Jaeger's own search does).
-const indexSlice = 15 * time.Minute
+// indexSteps are the newest parts of a long window the index is searched in before the whole
+// window. A busy service fills its list in the first step, so the index never groups a whole day
+// of its spans; each step searches only the services still short of the limit, the whole window
+// last (as Jaeger's own search does). A step is skipped when the window is under twice its length.
+var indexSteps = []time.Duration{15 * time.Minute, 2 * time.Hour}
 
 // searchIndex lists the search's traces, newest lastSeen first, at most Limit per service
 func searchIndex(ctx context.Context, run func(context.Context, string) (data.Frames, error), st models.TraceStore,
 	s traceSearch) ([]indexRow, error) {
-	query := func(s traceSearch) ([]indexRow, error) {
-		frames, err := run(ctx, indexSQL(st, s))
+	pending := make([]string, 0, len(s.Services))
+	known := map[string]bool{}
+	for _, svc := range s.Services {
+		if !known[svc] {
+			known[svc] = true
+			pending = append(pending, svc)
+		}
+	}
+	seen := map[string]bool{}
+	var out []indexRow
+	for _, step := range append(append([]time.Duration(nil), indexSteps...), 0) { // 0: the whole window
+		part := s
+		part.Services = pending
+		if step > 0 {
+			if s.From.IsZero() || s.To.Sub(s.From) <= 2*step {
+				continue
+			}
+			part.From = s.To.Add(-step)
+		}
+		frames, err := run(ctx, indexSQL(st, part))
 		if err != nil {
 			return nil, err
 		}
-		return readIndex(frames)
-	}
-	if s.From.IsZero() || s.To.Sub(s.From) <= 2*indexSlice {
-		return query(s)
-	}
-	recent := s
-	recent.From = s.To.Add(-indexSlice)
-	rows, err := query(recent)
-	if err != nil {
-		return nil, err
-	}
-	listed := map[string]int{}
-	for _, r := range rows {
-		listed[r.service]++
-	}
-	short := map[string]bool{}
-	var again []string
-	for _, svc := range s.Services {
-		if listed[svc] < s.Limit && !short[svc] {
-			short[svc] = true
-			again = append(again, svc)
+		rows, err := readIndex(frames)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if len(again) == 0 {
-		return rows, nil
-	}
-	whole := s
-	whole.Services = again
-	more, err := query(whole)
-	if err != nil {
-		return nil, err
-	}
-	// The short services' lists come from the whole window; the others keep the newest slice's.
-	seen := map[string]bool{}
-	out := make([]indexRow, 0, len(rows)+len(more))
-	for _, r := range rows {
-		if !short[r.service] && !seen[r.id] {
-			seen[r.id] = true
-			out = append(out, r)
+		// A service short of the limit in a step is searched again in the next; its rows here are
+		// a subset of the next step's.
+		short := map[string]bool{}
+		var next []string
+		if step > 0 {
+			listed := map[string]int{}
+			for _, r := range rows {
+				listed[r.service]++
+			}
+			for _, svc := range pending {
+				if listed[svc] < s.Limit {
+					short[svc] = true
+					next = append(next, svc)
+				}
+			}
 		}
-	}
-	for _, r := range more {
-		if !seen[r.id] {
-			seen[r.id] = true
-			out = append(out, r)
+		for _, r := range rows {
+			if !short[r.service] && !seen[r.id] {
+				seen[r.id] = true
+				out = append(out, r)
+			}
+		}
+		if pending = next; len(pending) == 0 {
+			break
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].last.After(out[j].last) })
