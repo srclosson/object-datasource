@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strconv"
 	"strings"
@@ -28,6 +30,10 @@ type fakeCH struct {
 	sqls  []string
 	// epoch sends firstSeen as nullable epoch-second floats and lastSeen as uint32 seconds
 	epoch bool
+	// hook, when set, runs first on every SQL, outside the lock (it may block)
+	hook func(sql string)
+	// notice, when set, is attached to the answer of each SQL it is keyed by: "index" or "spans"
+	notice map[string]data.Notice
 }
 
 type fakeIndexRow struct {
@@ -55,9 +61,26 @@ var (
 
 func (c *fakeCH) respond(m map[string]any) data.Frames {
 	sql, _ := m["rawSql"].(string)
+	if c.hook != nil {
+		c.hook(sql)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sqls = append(c.sqls, sql)
+	frames := c.answer(sql)
+	kind := "spans"
+	if strings.Contains(sql, models.DefaultTraceIndexTable) {
+		kind = "index"
+	}
+	if n, ok := c.notice[kind]; ok {
+		for _, f := range frames {
+			f.AppendNotices(n)
+		}
+	}
+	return frames
+}
+
+func (c *fakeCH) answer(sql string) data.Frames {
 	if strings.Contains(sql, models.DefaultTraceIndexTable) {
 		var ids, services []string
 		var firstT, lastT []time.Time
@@ -592,5 +615,161 @@ func TestTraceSearchInProgressNoUnbounded(t *testing.T) {
 	assertBounded(t, ch, 3, 3)
 	if isCached(t, ds, id) {
 		t.Error("an in-progress trace was cached")
+	}
+}
+
+// A caller that goes away mid-search doesn't stop the fetch: it finishes, warms the query
+// cache, and the next identical search makes no index SQL.
+func TestTraceSearchSurvivesCallerCancel(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	base := testBase()
+	ch.setIndex(ch.simpleTrace(t, 1, "checkout", base.Add(time.Minute)))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ch.hook = func(sql string) {
+		if strings.Contains(sql, models.DefaultTraceIndexTable) {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	query := traceQuery("jg", "checkout")
+	done := make(chan backend.DataResponse, 1)
+	go func() {
+		res, err := ds.QueryData(ctx, &backend.QueryDataRequest{
+			PluginContext: backend.PluginContext{OrgID: 2},
+			Queries:       []backend.DataQuery{{RefID: "T", JSON: []byte(query), TimeRange: backend.TimeRange{From: base, To: base.Add(10 * time.Minute)}}},
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- res.Responses["T"]
+	}()
+	<-entered
+	cancel()
+	time.Sleep(100 * time.Millisecond) // let a cancellable request notice
+	close(release)
+	select {
+	case res := <-done:
+		if ids, _, _ := traceRows(t, res); len(ids) != 1 {
+			t.Errorf("abandoned search ids = %v", ids)
+		}
+	case <-time.After(traceSearchFetchTimeout):
+		t.Fatal("the abandoned search never finished")
+	}
+	if ids, _, _ := traceRows(t, runTraceSearch(t, ds, base, base.Add(10*time.Minute), query)); len(ids) != 1 {
+		t.Errorf("second search ids = %v", ids)
+	}
+	if n := len(ch.recorded(true)); n != 1 {
+		t.Errorf("the second search should be a query-cache hit; index SQLs = %d", n)
+	}
+}
+
+// usageSink is a fake Loki push endpoint that hands back each event's line
+func usageSink(t *testing.T) (string, <-chan map[string]any) {
+	t.Helper()
+	events := make(chan map[string]any, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Streams []struct {
+				Values [][2]string `json:"values"`
+			} `json:"streams"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+			for _, s := range payload.Streams {
+				for _, v := range s.Values {
+					var ev map[string]any
+					if json.Unmarshal([]byte(v[1]), &ev) == nil {
+						events <- ev
+					}
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, events
+}
+
+func nextEvent(t *testing.T, events <-chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case ev := <-events:
+		return ev
+	case <-time.After(5 * time.Second):
+		t.Fatal("no usage event")
+		return nil
+	}
+}
+
+// verb_run says how the query cache answered: miss, then hit
+func TestTraceSearchUsageCacheField(t *testing.T) {
+	url, events := usageSink(t)
+	g := newFakeGrafana(t)
+	ch := &fakeCH{}
+	g.respond = ch.respond
+	ds := newTestDatasource(t, g.URL, testToken,
+		`{"traceStores":{"jg":{"clickhouseUid":"ch"}},"usageEvents":true,"usageEventsLokiPush":"`+url+`"}`)
+	base := testBase()
+	ch.setIndex(ch.simpleTrace(t, 1, "checkout", base.Add(time.Minute)))
+	for i, want := range []string{"miss", "hit"} {
+		traceRows(t, runTraceSearch(t, ds, base, base.Add(10*time.Minute), traceQuery("jg", "checkout")))
+		ev := nextEvent(t, events)
+		if ev["event"] != "verb_run" || ev["cache"] != want {
+			t.Errorf("search %d: event %v, want cache=%s", i, ev, want)
+		}
+	}
+}
+
+// A ClickHouse answer cut by the SQL row limit fails the search, so a short trace is never
+// assembled or cached
+func TestTraceSearchTruncatedAnswerIsError(t *testing.T) {
+	notice := data.Notice{Severity: data.NoticeSeverityWarning,
+		Text: "Results have been limited to 1000000 because the SQL row limit was reached"}
+	for _, kind := range []string{"index", "spans"} {
+		t.Run(kind, func(t *testing.T) {
+			ds, ch, _ := newTraceTest(t)
+			base := testBase()
+			a := ch.simpleTrace(t, 1, "checkout", base.Add(time.Minute))
+			ch.setIndex(a)
+			ch.notice = map[string]data.Notice{kind: notice}
+			res := runTraceSearch(t, ds, base, base.Add(10*time.Minute), traceQuery("jg", "checkout"))
+			if res.Error == nil || !strings.Contains(strings.ToLower(res.Error.Error()), "truncated") {
+				t.Errorf("want a truncation error, got %v (frames %v)", res.Error, res.Frames)
+			}
+			if isCached(t, ds, a.id) {
+				t.Error("a trace from a truncated answer was cached")
+			}
+		})
+	}
+	// An informational notice that mentions no limit isn't truncation
+	ds, ch, _ := newTraceTest(t)
+	base := testBase()
+	ch.setIndex(ch.simpleTrace(t, 1, "checkout", base.Add(time.Minute)))
+	ch.notice = map[string]data.Notice{"spans": {Severity: data.NoticeSeverityInfo, Text: "query took 3 ms"}}
+	if ids, _, _ := traceRows(t, runTraceSearch(t, ds, base, base.Add(10*time.Minute), traceQuery("jg", "checkout"))); len(ids) != 1 {
+		t.Errorf("ids = %v", ids)
+	}
+}
+
+func TestTruncationNotice(t *testing.T) {
+	for _, c := range []struct {
+		sev  data.NoticeSeverity
+		text string
+		want bool
+	}{
+		{data.NoticeSeverityWarning, "Results have been limited to 10 because the SQL row limit was reached", true},
+		{data.NoticeSeverityError, "result TRUNCATED", true},
+		{data.NoticeSeverityInfo, "row limit reached", false},
+		{data.NoticeSeverityWarning, "slow query", false},
+	} {
+		f := data.NewFrame("x")
+		f.AppendNotices(data.Notice{Severity: c.sev, Text: c.text})
+		if got := truncationNotice(data.Frames{f}) != ""; got != c.want {
+			t.Errorf("%v %q: truncated = %v", c.sev, c.text, got)
+		}
+	}
+	if truncationNotice(data.Frames{data.NewFrame("x")}) != "" {
+		t.Error("a frame without notices is not truncated")
 	}
 }

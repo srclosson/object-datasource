@@ -42,6 +42,9 @@ func decodeSpan(encoding string, raw string) (*model.Span, error) {
 	default:
 		return nil, fmt.Errorf("unknown span encoding %q", encoding)
 	}
+	if span.TraceID == (model.TraceID{}) || span.SpanID == 0 {
+		return nil, fmt.Errorf("decode %s span: zero trace or span id", encoding)
+	}
 	return span, nil
 }
 

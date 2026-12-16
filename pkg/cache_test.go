@@ -11,6 +11,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/srclosson/object-datasource/pkg/models"
 )
 
 const cachedLinks = `{
@@ -177,5 +179,43 @@ func TestMemoryStoreStaysWithinItsLimit(t *testing.T) {
 	}
 	if _, ok, _ := m.Get(context.Background(), "0"); ok {
 		t.Error("the entry expiring soonest should have been evicted")
+	}
+}
+
+// queryOutcome says how the cache answered: miss, hit, shared (joined a query in flight), bypass
+func TestQueryCacheOutcome(t *testing.T) {
+	c := &queryCache{store: newStore(models.CacheSettings{})}
+	tr := backend.TimeRange{From: time.UnixMilli(1000), To: time.UnixMilli(2000)}
+	model := map[string]any{"q": "x"}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	fetch := func(backend.TimeRange) (backend.DataResponse, error) {
+		once.Do(func() { close(entered) })
+		<-release
+		return backend.DataResponse{}, nil
+	}
+	outcomes := make(chan string, 2)
+	run := func() {
+		_, o, err := c.queryOutcome(context.Background(), 1, model, tr, time.Minute, false, fetch)
+		if err != nil {
+			t.Error(err)
+		}
+		outcomes <- o
+	}
+	go run()
+	<-entered
+	go run()
+	time.Sleep(100 * time.Millisecond) // the second joins the first's flight
+	close(release)
+	got := map[string]int{<-outcomes: 1}
+	got[<-outcomes]++
+	if got["miss"] != 1 || got["shared"] != 1 {
+		t.Errorf("concurrent outcomes = %v, want one miss and one shared", got)
+	}
+	if _, o, _ := c.queryOutcome(context.Background(), 1, model, tr, time.Minute, false, fetch); o != "hit" {
+		t.Errorf("repeat outcome = %s, want hit", o)
+	}
+	if _, o, _ := c.queryOutcome(context.Background(), 1, model, tr, time.Minute, true, fetch); o != "bypass" {
+		t.Errorf("alert outcome = %s, want bypass", o)
 	}
 }

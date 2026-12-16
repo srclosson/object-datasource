@@ -60,8 +60,7 @@ func TestIndexSQLShape(t *testing.T) {
 		"timestamp <= toDateTime(" + itoa(hi) + ")",
 		"argMin(service, timestamp) AS firstService",
 		"firstService AS service",
-		"ORDER BY lastSeen DESC",
-		"LIMIT 100",
+		"ORDER BY lastSeen DESC LIMIT 100 BY service LIMIT 200",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in: %s", want, got)
@@ -131,5 +130,19 @@ func TestSpansSQLProtobuf(t *testing.T) {
 	got := spansSQL(st, []string{"t1"}, spanWindow{})
 	if !strings.Contains(got, "base64Encode(model) AS model") {
 		t.Fatalf("protobuf must select base64: %s", got)
+	}
+}
+
+// The outer query lists per service: n BY service first, then n per service overall
+func TestIndexSQLLimitByService(t *testing.T) {
+	s := testSearch()
+	s.Limit = 20
+	got := indexSQL(testStore(), s)
+	by, all := strings.Index(got, "LIMIT 20 BY service"), strings.Index(got, "LIMIT 40")
+	if by < 0 || all < 0 || all < by {
+		t.Fatalf("want LIMIT 20 BY service before LIMIT 40: %s", got)
+	}
+	if !strings.HasSuffix(got, "ORDER BY lastSeen DESC LIMIT 20 BY service LIMIT 40") {
+		t.Errorf("limits must close the outer query: %s", got)
 	}
 }

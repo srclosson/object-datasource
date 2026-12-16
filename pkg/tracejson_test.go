@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"math"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	model "github.com/jaegertracing/jaeger-idl/model/v1"
 )
 
@@ -234,5 +236,39 @@ func TestAssembleNonFiniteFloats(t *testing.T) {
 	}
 	if f := out.Spans[0].Logs[0].Fields[0]; f.Type != "string" || f.Value != "NaN" {
 		t.Errorf("log field = %+v", f)
+	}
+}
+
+// Spans with zero trace or span ids are not spans: {} and null decode to them
+func TestDecodeSpanZeroIDs(t *testing.T) {
+	for _, raw := range []string{"{}", "null", `{"trace_id":"AAAAAAAAAAAAAAAAAAAAAA==","span_id":"AAAAAAAAAAA="}`} {
+		if s, err := decodeSpan("json", raw); err == nil {
+			t.Errorf("json %s: want error, got %+v", raw, s)
+		}
+	}
+	zeroTrace := model.Span{SpanID: model.NewSpanID(1)}
+	zeroSpan := model.Span{TraceID: model.NewTraceID(0, 1)}
+	for name, sp := range map[string]model.Span{"zero trace id": zeroTrace, "zero span id": zeroSpan} {
+		b, err := json.Marshal(sp)
+		noErr(t, err)
+		if _, err := decodeSpan("json", string(b)); err == nil {
+			t.Errorf("json %s: want error", name)
+		}
+		pb, err := sp.Marshal()
+		noErr(t, err)
+		if _, err := decodeSpan("protobuf", base64.StdEncoding.EncodeToString(pb)); err == nil {
+			t.Errorf("protobuf %s: want error", name)
+		}
+	}
+	if _, err := decodeSpan("protobuf", ""); err == nil {
+		t.Error("empty protobuf decoded")
+	}
+}
+
+// One span with zero ids fails the spans answer through assembleRows' decode-error path
+func TestAssembleRowsZeroIDSpan(t *testing.T) {
+	f := data.NewFrame("", data.NewField("traceID", nil, []string{"abc"}), data.NewField("model", nil, []string{"{}"}))
+	if _, err := assembleRows("json", data.Frames{f}); err == nil {
+		t.Error("want an error for a span with zero ids")
 	}
 }

@@ -168,9 +168,18 @@ func cacheKey(orgID int64, model map[string]any, tr backend.TimeRange) string {
 // query goes to the source anyway.
 func (c *queryCache) query(ctx context.Context, orgID int64, model map[string]any, tr backend.TimeRange, ttl time.Duration, fromAlert bool,
 	fetch func(backend.TimeRange) (backend.DataResponse, error)) (backend.DataResponse, error) {
+	res, _, err := c.queryOutcome(ctx, orgID, model, tr, ttl, fromAlert, fetch)
+	return res, err
+}
+
+// queryOutcome is query, also saying how the cache answered, as cache_requests_total counts it:
+// hit, miss, shared (joined an identical query in flight), bypass or error.
+func (c *queryCache) queryOutcome(ctx context.Context, orgID int64, model map[string]any, tr backend.TimeRange, ttl time.Duration, fromAlert bool,
+	fetch func(backend.TimeRange) (backend.DataResponse, error)) (backend.DataResponse, string, error) {
 	if ttl <= 0 || fromAlert {
 		cacheRequests.WithLabelValues("bypass").Inc()
-		return fetch(tr)
+		res, err := fetch(tr)
+		return res, "bypass", err
 	}
 	tr = alignRange(tr, ttl)
 	key := cacheKey(orgID, model, tr)
@@ -178,11 +187,12 @@ func (c *queryCache) query(ctx context.Context, orgID int64, model map[string]an
 	if b, ok, err := c.store.Get(ctx, key); err != nil {
 		backend.Logger.Warn("Query cache read failed; querying the source", "cache", c.store.Describe(), "error", err)
 		cacheRequests.WithLabelValues("error").Inc()
-		return fetch(tr)
+		res, err := fetch(tr)
+		return res, "error", err
 	} else if ok {
 		if frames, err := decodeFrames(b); err == nil {
 			cacheRequests.WithLabelValues("hit").Inc()
-			return backend.DataResponse{Frames: frames}, nil
+			return backend.DataResponse{Frames: frames}, "hit", nil
 		}
 	}
 
@@ -190,7 +200,11 @@ func (c *queryCache) query(ctx context.Context, orgID int64, model map[string]an
 		res backend.DataResponse
 		err error
 	}
+	// singleflight says shared to every caller of a flight others joined, the leader included;
+	// only the leader runs fn, so led tells a miss from a join
+	led := false
 	v, _, shared := c.group.Do(key, func() (any, error) {
+		led = true
 		res, err := fetch(tr)
 		if err == nil && res.Error == nil {
 			if b, encErr := encodeFrames(res.Frames); encErr == nil {
@@ -204,17 +218,17 @@ func (c *queryCache) query(ctx context.Context, orgID int64, model map[string]an
 		}
 		return result{res, err}, nil
 	})
-	if shared {
-		cacheRequests.WithLabelValues("shared").Inc()
-	} else {
-		cacheRequests.WithLabelValues("miss").Inc()
+	outcome := "miss"
+	if !led {
+		outcome = "shared"
 	}
+	cacheRequests.WithLabelValues(outcome).Inc()
 	r := v.(result)
 	if shared {
 		// Callers decorate the frames they get, so each needs its own copy
 		r.res.Frames = copyFrames(r.res.Frames)
 	}
-	return r.res, r.err
+	return r.res, outcome, r.err
 }
 
 func encodeFrames(frames data.Frames) ([]byte, error) {

@@ -105,12 +105,15 @@ func indexSQL(st models.TraceStore, s traceSearch) string {
 	for _, k := range keys {
 		where = append(where, "has(tags, "+chQuote(k+"="+s.Tags[k])+")")
 	}
+	// Each service lists its own newest traces (n BY service, then n per service overall);
+	// a trace counts under the first matching service it was seen in.
+	perService := max(len(s.Services), 1)
 	// The aggregate gets an internal alias in the inner query so that the WHERE's
 	// service column can't resolve to it; the outer query exposes it as service.
 	return fmt.Sprintf("SELECT traceID, firstService AS service, firstSeen, lastSeen FROM ("+
 		"SELECT traceID, argMin(service, timestamp) AS firstService, min(timestamp) AS firstSeen, max(timestamp) AS lastSeen "+
-		"FROM %s WHERE %s GROUP BY traceID) ORDER BY lastSeen DESC LIMIT %d",
-		chTable(st, st.IndexTable), strings.Join(where, " AND "), s.Limit)
+		"FROM %s WHERE %s GROUP BY traceID) ORDER BY lastSeen DESC LIMIT %d BY service LIMIT %d",
+		chTable(st, st.IndexTable), strings.Join(where, " AND "), s.Limit, s.Limit*perService)
 }
 
 // spansSQL fetches the span models of these traces, within w unless it is the zero value

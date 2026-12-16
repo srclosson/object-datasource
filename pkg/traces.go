@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -26,6 +27,10 @@ import (
 const (
 	traceSearchDefaultLimit = 100
 	traceSearchMaxLimit     = 500
+	// traceSearchFetchTimeout bounds a search's ClickHouse reads and cache writes. The fetch
+	// doesn't stop when its caller goes away, so an abandoned cold search still warms the caches
+	// and callers sharing its flight still get an answer.
+	traceSearchFetchTimeout = 30 * time.Second
 )
 
 var (
@@ -101,10 +106,13 @@ func (d *Datasource) traceSearchQuery(ctx context.Context, orgID int64, oq model
 	}
 	key := map[string]any{"verb": oq.Verb, "target": oq.Target, "params": oq.Params}
 	var stats traceSearchStats
-	res, err := d.cache.query(ctx, orgID, key, q.TimeRange, d.settings.CacheTTL(models.Metadata{}), fromAlert,
+	res, outcome, err := d.cache.queryOutcome(ctx, orgID, key, q.TimeRange, d.settings.CacheTTL(models.Metadata{}), fromAlert,
 		func(tr backend.TimeRange) (backend.DataResponse, error) {
+			// Detached from the caller (values such as the trace span stay), bounded by its own deadline
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), traceSearchFetchTimeout)
+			defer cancel()
 			s.From, s.To = tr.From, tr.To
-			f, err := d.searchTraces(ctx, orgID, oq.Target.UID, st, s, tr, fromAlert, &stats)
+			f, err := d.searchTraces(fctx, orgID, oq.Target.UID, st, s, tr, fromAlert, &stats)
 			if err != nil {
 				return backend.DataResponse{}, err
 			}
@@ -119,12 +127,12 @@ func (d *Datasource) traceSearchQuery(ctx context.Context, orgID int64, oq model
 		d.usage.emit(map[string]any{
 			"event": "verb_run", "org_id": orgID, "verb": oq.Verb, "params": fmt.Sprintf("%v", oq.Params),
 			"signal": "[traces]", "target_type": oq.Target.Type, "latency_ms": latency, "from_alert": fromAlert,
-			"index_ms": stats.indexMs, "spans_ms": stats.spansMs, "traces_total": stats.total,
+			"cache": outcome, "index_ms": stats.indexMs, "spans_ms": stats.spansMs, "traces_total": stats.total,
 			"traces_from_cache": stats.fromCache, "traces_fetched": stats.fetched,
 			"widened": stats.widened, "unbounded": stats.unbounded,
 		})
 		backend.Logger.Info("usage event", "org_id", orgID, "verb", oq.Verb, "target_type", oq.Target.Type,
-			"latency_ms", latency, "from_alert", fromAlert, "index_ms", stats.indexMs, "spans_ms", stats.spansMs,
+			"latency_ms", latency, "from_alert", fromAlert, "cache", outcome, "index_ms", stats.indexMs, "spans_ms", stats.spansMs,
 			"traces_total", stats.total, "traces_from_cache", stats.fromCache, "traces_fetched", stats.fetched,
 			"widened", stats.widened, "unbounded", stats.unbounded)
 	}
@@ -147,6 +155,11 @@ func (d *Datasource) searchTraces(ctx context.Context, orgID int64, jaegerUID st
 		res, err := d.grafana.query(ctx, orgID, chQueryModel(st.ClickHouseUID, sql), tr, fromAlert)
 		if err == nil && res.Error != nil {
 			err = res.Error
+		}
+		if err == nil {
+			if n := truncationNotice(res.Frames); n != "" {
+				err = fmt.Errorf("the ClickHouse answer was truncated (%s)", n)
+			}
 		}
 		return res.Frames, err
 	}
@@ -501,6 +514,23 @@ func fieldTime(f *data.Field, i int) (time.Time, bool) {
 	}
 	whole, frac := math.Modf(sec)
 	return time.Unix(int64(whole), int64(frac*1e9)), true
+}
+
+// truncationNotice is the text of a notice saying an answer was cut short, as sqlutil and
+// sqlds attach when the SQL row limit is reached; "" when there is none
+func truncationNotice(frames data.Frames) string {
+	for _, f := range frames {
+		if f == nil || f.Meta == nil {
+			continue
+		}
+		for _, n := range f.Meta.Notices {
+			text := strings.ToLower(n.Text)
+			if n.Severity >= data.NoticeSeverityWarning && (strings.Contains(text, "limit") || strings.Contains(text, "truncat")) {
+				return n.Text
+			}
+		}
+	}
+	return ""
 }
 
 func endSpan(sp trace.Span, err error) {
