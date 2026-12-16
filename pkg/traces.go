@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -166,14 +167,10 @@ func (d *Datasource) searchTraces(ctx context.Context, orgID int64, jaegerUID st
 
 	idxCtx, idxSpan := tracing.DefaultTracer().Start(ctx, "traceSearch.index")
 	t0 := time.Now()
-	frames, err := sqlFrames(idxCtx, indexSQL(st, s))
+	rows, err := searchIndex(idxCtx, sqlFrames, st, s)
 	stats.indexMs = time.Since(t0).Milliseconds()
 	traceSearchSeconds.WithLabelValues("index").Observe(time.Since(t0).Seconds())
 	endSpan(idxSpan, err)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := readIndex(frames)
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +433,70 @@ func assembleRows(encoding string, frames data.Frames) (map[string]assembledTrac
 }
 
 // readIndex reads the index answer by column name
+// indexSlice is the newest part of a long window the index is searched in first. A busy service
+// fills its list there, so the index never groups a whole day of its spans; only services still
+// short of the limit are searched again over the whole window (as Jaeger's own search does).
+const indexSlice = 15 * time.Minute
+
+// searchIndex lists the search's traces, newest lastSeen first, at most Limit per service
+func searchIndex(ctx context.Context, run func(context.Context, string) (data.Frames, error), st models.TraceStore,
+	s traceSearch) ([]indexRow, error) {
+	query := func(s traceSearch) ([]indexRow, error) {
+		frames, err := run(ctx, indexSQL(st, s))
+		if err != nil {
+			return nil, err
+		}
+		return readIndex(frames)
+	}
+	if s.From.IsZero() || s.To.Sub(s.From) <= 2*indexSlice {
+		return query(s)
+	}
+	recent := s
+	recent.From = s.To.Add(-indexSlice)
+	rows, err := query(recent)
+	if err != nil {
+		return nil, err
+	}
+	listed := map[string]int{}
+	for _, r := range rows {
+		listed[r.service]++
+	}
+	short := map[string]bool{}
+	var again []string
+	for _, svc := range s.Services {
+		if listed[svc] < s.Limit && !short[svc] {
+			short[svc] = true
+			again = append(again, svc)
+		}
+	}
+	if len(again) == 0 {
+		return rows, nil
+	}
+	whole := s
+	whole.Services = again
+	more, err := query(whole)
+	if err != nil {
+		return nil, err
+	}
+	// The short services' lists come from the whole window; the others keep the newest slice's.
+	seen := map[string]bool{}
+	out := make([]indexRow, 0, len(rows)+len(more))
+	for _, r := range rows {
+		if !short[r.service] && !seen[r.id] {
+			seen[r.id] = true
+			out = append(out, r)
+		}
+	}
+	for _, r := range more {
+		if !seen[r.id] {
+			seen[r.id] = true
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].last.After(out[j].last) })
+	return out, nil
+}
+
 func readIndex(frames data.Frames) ([]indexRow, error) {
 	var rows []indexRow
 	for _, f := range frames {

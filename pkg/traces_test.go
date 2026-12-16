@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +58,21 @@ var (
 	reTraceIDs = regexp.MustCompile(`traceID IN \(([^)]*)\)`)
 	reFrom     = regexp.MustCompile(`timestamp >= toDateTime\((\d+)\)`)
 	reTo       = regexp.MustCompile(`timestamp <= toDateTime\((\d+)\)`)
+	reServices = regexp.MustCompile(`service IN \(([^)]*)\)`)
+	reLimitBy  = regexp.MustCompile(`LIMIT (\d+) BY service`)
 )
+
+// sqlBounds reads the timestamp bounds of a SQL statement; a missing one is open
+func sqlBounds(sql string) (from, to int64) {
+	from, to = 0, 1<<62
+	if m := reFrom.FindStringSubmatch(sql); m != nil {
+		from, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	if m := reTo.FindStringSubmatch(sql); m != nil {
+		to, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	return from, to
+}
 
 func (c *fakeCH) respond(m map[string]any) data.Frames {
 	sql, _ := m["rawSql"].(string)
@@ -86,7 +101,27 @@ func (c *fakeCH) answer(sql string) data.Frames {
 		var firstT, lastT []time.Time
 		var firstE []*float64
 		var lastE []uint32
-		for _, r := range c.index {
+		// Like the real index: rows of the listed services with a span inside the bounds
+		from, to := sqlBounds(sql)
+		inServices := map[string]bool{}
+		if m := reServices.FindStringSubmatch(sql); m != nil {
+			for _, q := range strings.Split(m[1], ", ") {
+				inServices[strings.Trim(q, "'")] = true
+			}
+		}
+		perService := 1 << 30
+		if m := reLimitBy.FindStringSubmatch(sql); m != nil {
+			perService, _ = strconv.Atoi(m[1])
+		}
+		rows := append([]fakeIndexRow(nil), c.index...)
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].last.After(rows[j].last) })
+		listed := map[string]int{}
+		for _, r := range rows {
+			if (len(inServices) > 0 && !inServices[r.service]) || r.last.Unix() < from || r.first.Unix() > to ||
+				listed[r.service] >= perService {
+				continue
+			}
+			listed[r.service]++
 			ids = append(ids, r.id)
 			services = append(services, r.service)
 			f := float64(r.first.Unix())
@@ -111,13 +146,7 @@ func (c *fakeCH) answer(sql string) data.Frames {
 			want[strings.Trim(q, "'")] = true
 		}
 	}
-	var from, to int64 = 0, 1 << 62
-	if m := reFrom.FindStringSubmatch(sql); m != nil {
-		from, _ = strconv.ParseInt(m[1], 10, 64)
-	}
-	if m := reTo.FindStringSubmatch(sql); m != nil {
-		to, _ = strconv.ParseInt(m[1], 10, 64)
-	}
+	from, to := sqlBounds(sql)
 	ids, mods := []string{}, []string{}
 	for _, s := range c.spans {
 		if want[s.traceID] && s.start.Unix() >= from && s.start.Unix() <= to {
@@ -771,5 +800,94 @@ func TestTruncationNotice(t *testing.T) {
 	}
 	if truncationNotice(data.Frames{data.NewFrame("x")}) != "" {
 		t.Error("a frame without notices is not truncated")
+	}
+}
+
+// indexSQLs are the index statements the fake answered, in order
+func (c *fakeCH) indexSQLs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, q := range c.sqls {
+		if strings.Contains(q, models.DefaultTraceIndexTable) {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func limitQuery(uid string, limit int, services ...string) string {
+	b, _ := json.Marshal(map[string]any{
+		"verb":   "traceSearch",
+		"target": map[string]string{"uid": uid, "type": "jaeger"},
+		"params": map[string]any{"services": services, "limit": []string{strconv.Itoa(limit)}},
+	})
+	return string(b)
+}
+
+// A long window searches the index's newest 15 minutes first; only services short of the limit
+// there are searched again over the whole window.
+func TestTraceSearchIndexRecentSliceFirst(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	from := to.Add(-24 * time.Hour)
+	add := func(n uint64, service string, at time.Time) string {
+		id := ch.addTrace(t, model.NewTraceID(0, n), service, tspan{id: n, start: at, dur: time.Second})
+		ch.index = append(ch.index, fakeIndexRow{id: id, service: service, first: at, last: at.Add(time.Second)})
+		return id
+	}
+	b1 := add(1, "busy", to.Add(-2*time.Minute))
+	b2 := add(2, "busy", to.Add(-4*time.Minute))
+	add(3, "busy", to.Add(-6*time.Minute))
+	q1 := add(4, "quiet", to.Add(-5*time.Hour))
+	ids, services, _ := traceRows(t, runTraceSearch(t, ds, from, to, limitQuery("jg", 2, "busy", "quiet")))
+	if want := []string{b1, b2, q1}; strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("ids = %v (services %v), want %v", ids, services, want)
+	}
+	idx := ch.indexSQLs()
+	if len(idx) != 2 {
+		t.Fatalf("index SQLs = %d, want 2: %v", len(idx), idx)
+	}
+	f0, _ := sqlBounds(idx[0])
+	if got := to.Unix() - f0; got > int64((15*time.Minute).Seconds())+60 {
+		t.Errorf("first index SQL covers %ds, want the newest 15 minutes", got)
+	}
+	if !strings.Contains(idx[0], "service IN ('busy', 'quiet')") {
+		t.Errorf("first index SQL misses a service: %s", idx[0])
+	}
+	if f1, _ := sqlBounds(idx[1]); f1 > from.Unix() || !strings.Contains(idx[1], "service IN ('quiet')") {
+		t.Errorf("second index SQL = %s, want the whole window for quiet only", idx[1])
+	}
+}
+
+func TestTraceSearchIndexSliceEnough(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	for n := uint64(1); n <= 3; n++ {
+		at := to.Add(-time.Duration(n) * time.Minute)
+		id := ch.addTrace(t, model.NewTraceID(0, n), "busy", tspan{id: n, start: at, dur: time.Second})
+		ch.index = append(ch.index, fakeIndexRow{id: id, service: "busy", first: at, last: at.Add(time.Second)})
+	}
+	ids, _, _ := traceRows(t, runTraceSearch(t, ds, to.Add(-24*time.Hour), to, limitQuery("jg", 2, "busy")))
+	if len(ids) != 2 {
+		t.Fatalf("ids = %v, want 2", ids)
+	}
+	if n := len(ch.indexSQLs()); n != 1 {
+		t.Fatalf("index SQLs = %d, want 1 (the newest slice was enough)", n)
+	}
+}
+
+func TestTraceSearchIndexShortWindowOneQuery(t *testing.T) {
+	ds, ch, _ := newTraceTest(t)
+	to := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	at := to.Add(-20 * time.Minute)
+	id := ch.addTrace(t, model.NewTraceID(0, 9), "quiet", tspan{id: 9, start: at, dur: time.Second})
+	ch.index = append(ch.index, fakeIndexRow{id: id, service: "quiet", first: at, last: at.Add(time.Second)})
+	ids, _, _ := traceRows(t, runTraceSearch(t, ds, to.Add(-30*time.Minute), to, limitQuery("jg", 5, "quiet")))
+	if len(ids) != 1 {
+		t.Fatalf("ids = %v, want 1", ids)
+	}
+	if n := len(ch.indexSQLs()); n != 1 {
+		t.Fatalf("index SQLs = %d, want 1 for a 30-minute window", n)
 	}
 }
