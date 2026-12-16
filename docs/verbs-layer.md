@@ -56,11 +56,69 @@ The full UI of every drilldown we have fits a small, fixed set:
 | `aggregate(metric, group, range, filters)` | how much / how fast | timeseries/stat frames |
 | `profileTypes(range, filters)` | which profiles a service sends | table: `type` (canonical: `cpu`, `alloc_space`, `alloc_objects`, `inuse_space`, `inuse_objects`, `goroutines`, `mutex`, `block`), `label` |
 | `profile(type, range, filters, spans?)` | where a service's time or memory goes | Grafana flame-graph frame (`level`, `value`, `self`, `label`) and the type's time series; `meta.custom.ignoredFilters` lists filter keys profiles can't honour |
+| `traceSearch(services, range, operation?, tags?, limit?)` | which traces a service (or several) produced | table `traces`: `traceID`, `service`, `trace` (Jaeger JSON), newest first — see §3a |
 
 Verbs carry **canonical parameters only**: semconv keys, semantic time
 ranges, canonical filters (the existing `models.Filter` type — same wire
 type as today's filter layer). No dialect escapes to the caller, per the
 existing contract in `pkg/models/query.go`.
+
+### 3a. `traceSearch`
+
+Jaeger trace search answered from the jaeger-clickhouse tables instead of
+the Jaeger query API. It needs a trace store for the Jaeger datasource in
+the settings (`jsonData.traceStores`, keyed by the Jaeger datasource uid):
+
+```json
+{"traceStores": {"<jaegerUid>": {"clickhouseUid": "<clickhouseUid>", "database": "", "indexTable": "jaeger_index_local",
+  "spansTable": "jaeger_spans_local", "encoding": "json", "maxTraceSpan": "15m"}}}
+```
+
+Only `clickhouseUid` is required. The SQL runs through that Grafana
+ClickHouse datasource (`/api/ds/query`, the plugin's service account), like
+every other verb.
+
+**Query.** `{verb: "traceSearch", target: {uid: <jaegerUid>, type: "jaeger"},
+params: {services: [...], operation?: [op], tags?: [<JSON object string>],
+limit?: ["100"]}}`. The window is the query's time range. `tags` is the
+JSON object Jaeger's own `tags` search parameter takes; each pair must be a
+span tag `key=value`. `limit` defaults to 100 and is clamped to 1–500.
+
+**Answer.** One frame named `traces` with string fields `traceID`, `service`
+and `trace` (one element of the `data` array of Jaeger's `/api/traces`
+answer), in index order: newest `lastSeen` first. `service` comes from the
+index: the trace's earliest span among the searched services in the window. No traces is an empty frame,
+not an error.
+
+**Errors** (`DataResponse.Error`): `no trace store for datasource <uid>`
+and `traceSearch needs at least one service` (400); ClickHouse and Grafana
+errors are passed through (502).
+
+**How it runs.**
+
+1. The whole answer goes through the query cache (default TTL, quantised
+   window, identical searches in flight share one run).
+2. The index SQL lists the window's trace ids (`timestamp`-bounded, values
+   quoted with `chQuote`).
+3. Finished traces come from the trace cache by id (memory: 1 h, 128 MiB;
+   Redis: 24 h). A cache read error counts as all misses.
+4. The rest are fetched from the spans table within
+   `[min firstSeen − L, max lastSeen + L]`, L = `maxTraceSpan`.
+5. A fetched trace that looks cut by that window (a span near an edge, or
+   a span whose parent is missing) is refetched with its window doubled
+   on the suspect side(s), then doubled again, then unbounded. Only the
+   suspect ids go into each refetch. A trace still missing a parent after
+   the unbounded fetch is returned but not cached.
+6. Every complete trace quiet for 5 minutes is put in the trace cache.
+
+**Telemetry.** Histogram `grafana_object_datasource_trace_search_seconds`
+(`stage` = `index`, `spans`, `total`); counter
+`grafana_object_datasource_span_window_widened_total` (`step` = `1`, `2`,
+`unbounded`, one per trace refetched); the `verb_run` usage event adds
+`index_ms`, `spans_ms`, `traces_total`, `traces_from_cache`,
+`traces_fetched`, `widened` and `unbounded`; child spans
+`traceSearch.index`, `traceSearch.spans`, `traceSearch.widen` and
+`traceSearch.assemble` (no-ops when Grafana runs no tracing).
 
 ## 4. Recipes (per-dialect synthesis)
 

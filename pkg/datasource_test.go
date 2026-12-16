@@ -28,6 +28,8 @@ type fakeGrafana struct {
 	mu       sync.Mutex
 	requests []map[string]any
 	headers  []http.Header
+	// respond, when set, answers every /api/ds/query query from its model
+	respond func(model map[string]any) data.Frames
 }
 
 // queryCount is how many queries reached /api/ds/query
@@ -67,6 +69,10 @@ func newFakeGrafana(t *testing.T) *fakeGrafana {
 			res := backend.NewQueryDataResponse()
 			for _, q := range body["queries"].([]any) {
 				refID := q.(map[string]any)["refId"].(string)
+				if f.respond != nil {
+					res.Responses[refID] = backend.DataResponse{Frames: f.respond(q.(map[string]any))}
+					continue
+				}
 				// A query with a "table" answers with that table, as a SQL datasource would;
 				// one with "series" answers with a series per label set, as Prometheus would
 				if table, ok := q.(map[string]any)["table"].(map[string]any); ok {
