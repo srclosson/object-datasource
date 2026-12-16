@@ -105,8 +105,11 @@ func indexSQL(st models.TraceStore, s traceSearch) string {
 	for _, k := range keys {
 		where = append(where, "has(tags, "+chQuote(k+"="+s.Tags[k])+")")
 	}
-	return fmt.Sprintf("SELECT traceID, argMin(service, timestamp) AS service, min(timestamp) AS firstSeen, max(timestamp) AS lastSeen "+
-		"FROM %s WHERE %s GROUP BY traceID ORDER BY lastSeen DESC LIMIT %d",
+	// The aggregate gets an internal alias in the inner query so that the WHERE's
+	// service column can't resolve to it; the outer query exposes it as service.
+	return fmt.Sprintf("SELECT traceID, firstService AS service, firstSeen, lastSeen FROM ("+
+		"SELECT traceID, argMin(service, timestamp) AS firstService, min(timestamp) AS firstSeen, max(timestamp) AS lastSeen "+
+		"FROM %s WHERE %s GROUP BY traceID) ORDER BY lastSeen DESC LIMIT %d",
 		chTable(st, st.IndexTable), strings.Join(where, " AND "), s.Limit)
 }
 

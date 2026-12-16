@@ -58,13 +58,22 @@ func TestIndexSQLShape(t *testing.T) {
 		"service IN ('a', 'b')",
 		"timestamp >= toDateTime(" + itoa(lo) + ")",
 		"timestamp <= toDateTime(" + itoa(hi) + ")",
-		"argMin(service, timestamp)",
+		"argMin(service, timestamp) AS firstService",
+		"firstService AS service",
 		"ORDER BY lastSeen DESC",
 		"LIMIT 100",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in: %s", want, got)
 		}
+	}
+	// service IN must sit in the WHERE of the inner query, where no alias named service exists
+	where := got[strings.Index(got, " WHERE "):strings.Index(got, " GROUP BY ")]
+	if !strings.Contains(where, "service IN ('a', 'b')") || strings.Contains(where, "AS service") {
+		t.Errorf("WHERE must filter the column only: %s", where)
+	}
+	if strings.Contains(got[strings.Index(got, " FROM db.idx"):], "AS service") {
+		t.Errorf("no AS service may be in scope of the inner query: %s", got)
 	}
 	for _, not := range []string{"operation", "durationUs"} {
 		if strings.Contains(got, not) {
