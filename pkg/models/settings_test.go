@@ -73,6 +73,7 @@ func TestLoadSettingsTraceStoreInvalid(t *testing.T) {
 		"bad encoding":      `{"traceStores":{"jaeger":{"clickhouseUid":"ch","encoding":"xml"}}}`,
 		"bad index table":   `{"traceStores":{"jaeger":{"clickhouseUid":"ch","indexTable":"t; DROP TABLE x"}}}`,
 		"bad spans table":   `{"traceStores":{"jaeger":{"clickhouseUid":"ch","spansTable":"a b"}}}`,
+		"bad database":      `{"traceStores":{"jaeger":{"clickhouseUid":"ch","database":"d; DROP"}}}`,
 		"non-positive span": `{"traceStores":{"jaeger":{"clickhouseUid":"ch","maxTraceSpan":"0s"}}}`,
 	}
 	for name, jd := range cases {
@@ -82,5 +83,15 @@ func TestLoadSettingsTraceStoreInvalid(t *testing.T) {
 				t.Fatalf("want error naming the store key, got %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadSettingsTraceStoreTrimsUID(t *testing.T) {
+	s, err := loadWith(t, `{"traceStores":{"jaeger":{"clickhouseUid":"  ch  "}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts, _ := s.TraceStore("jaeger"); ts.ClickHouseUID != "ch" {
+		t.Fatalf("clickhouseUid = %q, want trimmed", ts.ClickHouseUID)
 	}
 }

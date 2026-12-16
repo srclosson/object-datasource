@@ -100,7 +100,8 @@ var tableName = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
 
 func (j traceStoreJSON) load() (TraceStore, error) {
 	ts := j.TraceStore
-	if strings.TrimSpace(ts.ClickHouseUID) == "" {
+	ts.ClickHouseUID = strings.TrimSpace(ts.ClickHouseUID)
+	if ts.ClickHouseUID == "" {
 		return ts, fmt.Errorf("clickhouseUid is required")
 	}
 	if ts.IndexTable == "" {
@@ -108,6 +109,9 @@ func (j traceStoreJSON) load() (TraceStore, error) {
 	}
 	if ts.SpansTable == "" {
 		ts.SpansTable = DefaultTraceSpansTable
+	}
+	if ts.Database != "" && !tableName.MatchString(ts.Database) {
+		return ts, fmt.Errorf("database %q may only use letters, digits, '_' and '.'", ts.Database)
 	}
 	for _, name := range []string{ts.IndexTable, ts.SpansTable} {
 		if !tableName.MatchString(name) {
