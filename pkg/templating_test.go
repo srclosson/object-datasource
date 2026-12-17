@@ -70,3 +70,22 @@ func TestQueryAppliesVariables(t *testing.T) {
 		t.Errorf("variables not applied: %s", expr)
 	}
 }
+
+// Multi-value variables format the same way for every PromQL datasource type:
+// VictoriaMetrics' types used to get glob ({a,b}), which isn't PromQL.
+func TestInterpolateRegexForEveryPromQLType(t *testing.T) {
+	run := func(dsType string) string {
+		model := map[string]any{"expr": `up{job=~"$job"}`}
+		interpolate(model, map[string]models.VarValue{"job": {"a", "b"}}, dsType)
+		return model["expr"].(string)
+	}
+	want := run("prometheus")
+	for _, ds := range []string{"victoriametrics", "grafana-victoriametrics-datasource"} {
+		if got := run(ds); got != want {
+			t.Errorf("%s: got %s, want %s (as prometheus)", ds, got, want)
+		}
+	}
+	if strings.Contains(want, "{a,b}") {
+		t.Errorf("prometheus should get regex format: %s", want)
+	}
+}

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/srclosson/object-datasource/pkg/models"
 )
 
@@ -19,12 +22,12 @@ func verbQuery(verb string, uid, dsType string, params map[string]models.VarValu
 }
 
 func TestSynthesizeServicesPromQL(t *testing.T) {
-	model, sig, _, err := verbQuery("services", "metrics", "prometheus", nil, nil)
+	model, sig, md, err := verbQuery("services", "metrics", "prometheus", nil, nil)
 	if err != nil {
 		t.Fatalf("services: %v", err)
 	}
 	expr, _ := model["expr"].(string)
-	want := "count by (service_name) (count_over_time(traces_span_metrics_calls_total{}[1h0m0s]))"
+	want := "sum by (service_name) (increase(traces_span_metrics_calls_total{}[1h0m0s]))"
 	if expr != want {
 		t.Errorf("unexpected expr:\n got %s\nwant %s", expr, want)
 	}
@@ -37,6 +40,39 @@ func TestSynthesizeServicesPromQL(t *testing.T) {
 	}
 	if sig.Vis != "table" {
 		t.Errorf("preferred visualization should be table: %v", sig.Vis)
+	}
+	// app-drilldown reads service_name off labeled number fields: the frames
+	// must stay numeric series, not a table with a string column.
+	if sig.GrafanaType != data.FrameTypeNumericMulti {
+		t.Errorf("services frames should be numeric-multi: %v", sig.GrafanaType)
+	}
+	if md.DisplayName != "${__field.labels.service_name}" {
+		t.Errorf("each series should be named by its service: %q", md.DisplayName)
+	}
+}
+
+// Decorated services frames: every column is named by its own service, and
+// the service_name label app-drilldown reads survives decoration.
+func TestServicesDisplayNamePerSeries(t *testing.T) {
+	_, _, md, err := verbQuery("services", "metrics", "prometheus", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames data.Frames
+	for _, svc := range []string{"cart", "checkout"} {
+		frames = append(frames, data.NewFrame("",
+			data.NewField("Time", nil, []time.Time{time.Unix(0, 0)}),
+			data.NewField("Value", data.Labels{"service_name": svc}, []float64{1})))
+	}
+	decorate(frames, "services() metrics", md, nil, nil)
+	for i, svc := range []string{"cart", "checkout"} {
+		f := frames[i].Fields[1]
+		if got := f.Config.DisplayNameFromDS; got != svc {
+			t.Errorf("frame %d display name = %q, want %q", i, got, svc)
+		}
+		if f.Labels["service_name"] != svc {
+			t.Errorf("frame %d lost its service_name label: %v", i, f.Labels)
+		}
 	}
 }
 
@@ -382,6 +418,81 @@ func TestLogsParserRejects(t *testing.T) {
 	}
 }
 
+// The editor's verb, metric and target-type lists are hand copies of the
+// backend's (src/types.ts): this fails when one side gains an entry the
+// other lacks, so the editor can't silently fall behind again.
+func TestVerbCatalogMatchesEditor(t *testing.T) {
+	src, err := os.ReadFile("../src/types.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listOf := func(name string) map[string]bool {
+		m := regexp.MustCompile(`(?s)export const ` + name + `[^=]*=\s*\[(.*?)\];`).FindSubmatch(src)
+		if m == nil {
+			t.Fatalf("src/types.ts has no %s list", name)
+		}
+		// Option lists ({ value, label }) contribute their values; plain lists every string.
+		item := regexp.MustCompile(`'([^']+)'`)
+		if strings.Contains(string(m[1]), "value:") {
+			item = regexp.MustCompile(`value: '([^']+)'`)
+		}
+		out := map[string]bool{}
+		for _, q := range item.FindAllSubmatch(m[1], -1) {
+			out[string(q[1])] = true
+		}
+		return out
+	}
+	check := func(name string, editor map[string]bool, backend []string) {
+		be := map[string]bool{}
+		for _, v := range backend {
+			be[v] = true
+			if !editor[v] {
+				t.Errorf("%s: backend has %q, the editor doesn't", name, v)
+			}
+		}
+		for v := range editor {
+			if !be[v] {
+				t.Errorf("%s: the editor offers %q, the backend doesn't", name, v)
+			}
+		}
+	}
+	check("VERBS", listOf("VERBS"), knownVerbs)
+	check("VERB_METRICS", listOf("VERB_METRICS"), knownMetrics)
+	var types []string
+	for k := range promqlDialects {
+		types = append(types, k)
+	}
+	for k := range lokiDialects {
+		types = append(types, k)
+	}
+	check("VERB_TARGET_TYPES", listOf("VERB_TARGET_TYPES"), types)
+}
+
+// Every catalog entry is one synthesizeVerb actually answers.
+func TestVerbCatalogSynthesizes(t *testing.T) {
+	svc := []models.Filter{{Key: "service.name", Op: "=", Value: "cart"}}
+	for _, v := range knownVerbs {
+		dsType := "prometheus"
+		if v == "logs" {
+			dsType = "loki"
+		}
+		params := map[string]models.VarValue{"metric": {"service.call.rate"}}
+		if _, _, _, err := verbQuery(v, "x", dsType, params, svc); err != nil {
+			t.Errorf("verb %s: %v", v, err)
+		}
+	}
+	for _, m := range knownMetrics {
+		dsType := "prometheus"
+		if m == "log.volume" {
+			dsType = "loki"
+		}
+		params := map[string]models.VarValue{"metric": {m}, "source": {"cart"}}
+		if _, _, _, err := verbQuery("aggregate", "x", dsType, params, svc); err != nil {
+			t.Errorf("metric %s: %v", m, err)
+		}
+	}
+}
+
 func TestLogVolumeByParsedField(t *testing.T) {
 	svc := []models.Filter{{Key: "service.name", Op: "=", Value: "checkout"}}
 	model, _, _, err := verbQuery("aggregate", "loki", "loki",
@@ -431,7 +542,7 @@ func TestExcludeParam(t *testing.T) {
 	sel, err := logSelector(models.ObjectQuery{
 		Params:  map[string]models.VarValue{"search": {"s"}, "exclude": {`a"b`, "", "c.d"}},
 		Filters: []models.Filter{{Key: "service.name", Op: "=", Value: "x"}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +559,7 @@ func TestSearchAndExcludeEscapeNewlines(t *testing.T) {
 			Params:  map[string]models.VarValue{param: {"at foo\n\tat bar"}},
 			Filters: []models.Filter{{Key: "service.name", Op: "=", Value: "x"}},
 		}
-		sel, err := logSelector(oq)
+		sel, err := logSelector(oq, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -458,5 +569,37 @@ func TestSearchAndExcludeEscapeNewlines(t *testing.T) {
 		if !strings.Contains(sel, `foo\n`+"\t"+`at bar`) {
 			t.Fatalf("%s: newline not escaped as \\n in %q", param, sel)
 		}
+	}
+}
+
+// The logs verbs compile status.code and trace.id like links do: the fleet's
+// statusMapping (or the built-in severity matcher), and a line filter.
+func TestLogSelectorStatusAndTraceID(t *testing.T) {
+	oq := models.ObjectQuery{Filters: []models.Filter{
+		{Key: "service.name", Op: "=", Value: "cart"},
+		{Key: "status.code", Op: "=", Value: "error"},
+		{Key: "trace.id", Op: "=", Value: "abc123"},
+	}}
+	mapping := map[string]map[string]string{"loki": {"error": `level="error"`}}
+	sel, err := logSelector(oq, mapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sel, "status_code") {
+		t.Errorf("status.code leaked through as a literal label: %s", sel)
+	}
+	if !strings.Contains(sel, `| level="error"`) {
+		t.Errorf("status.code should use the fleet's statusMapping: %s", sel)
+	}
+	if !strings.HasSuffix(sel, ` |= "abc123"`) {
+		t.Errorf("trace.id should be a line filter: %s", sel)
+	}
+	wantLink, _, _ := compileFilter("loki", models.Filter{Key: "status.code", Op: "=", Value: "error"}, nil)
+	sel, err = logSelector(oq, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sel, "| "+wantLink) {
+		t.Errorf("without a mapping, status.code should match the link compiler's %q: %s", wantLink, sel)
 	}
 }

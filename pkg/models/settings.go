@@ -43,22 +43,26 @@ func datasourceOf(query json.RawMessage, uid string) DataSourceRef {
 }
 
 type jsonData struct {
-	QueryLinks []QueryLink         `json:"queryLinks,omitempty"`
-	Folders    map[string]Metadata `json:"folders,omitempty"`
-	Cache      CacheSettings       `json:"cache,omitempty"`
+	// BasicAuthUser is the name of a Grafana user whose credentials run query links. Unlike a
+	// service account token, a user works in every org they belong to (via X-Grafana-Org-Id),
+	// which makes it the credential for setups spanning multiple organizations.
+	BasicAuthUser string              `json:"basicAuthUser,omitempty"`
+	QueryLinks    []QueryLink         `json:"queryLinks,omitempty"`
+	Folders       map[string]Metadata `json:"folders,omitempty"`
+	Cache         CacheSettings       `json:"cache,omitempty"`
 	// StatusMapping re-points the canonical status.code filter at a fleet'
 	// actual labels, per dialect: {"promql": {"error": "<matcher fragment>"},
 	// "loki": {"error": "<matcher fragment>"}}. A fragment is a whole
 	// matcher (label + operator + value) used verbatim for the '=' op, and
-	// operator-negated for '!='. The built-in contract mappings (contract
-	// §5) apply when omitted.
+	// operator-negated for '!='. The built-in mappings (span_status for
+	// PromQL, severity_text for Loki) apply when omitted.
 	StatusMapping map[string]map[string]string `json:"statusMapping,omitempty"`
-	// UsageEvents turns on structured usage-event log lines (platform
-	// efficacy telemetry, contract §7) for queries through this bridge.
+	// UsageEvents turns on structured usage-event log lines (one per
+	// operation run) for queries through this datasource.
 	UsageEvents bool `json:"usageEvents,omitempty"`
 	// UsageEventsLokiPush, when set, additionally ships each usage event as
 	// a log stream to Loki's push API (in-cluster, no credentials), making
-	// them queryable in dashboards and Aiden.
+	// them queryable in dashboards and by agents.
 	UsageEventsLokiPush string `json:"usageEventsLokiPush,omitempty"`
 }
 
@@ -86,7 +90,11 @@ type Settings struct {
 	// ServiceAccountToken is a token pasted into the datasource settings. Used when Grafana
 	// hasn't given the plugin a managed service account.
 	ServiceAccountToken string
-	QueryLinks          []QueryLink
+	// BasicAuthUser and BasicAuthPassword are a Grafana user's credentials, used when no token
+	// is set. A user works in every org they belong to, unlike a token, which is bound to one.
+	BasicAuthUser     string
+	BasicAuthPassword string
+	QueryLinks        []QueryLink
 	// Folders is the metadata of folders in the tree, by path
 	Folders map[string]Metadata
 	Cache   CacheSettings
@@ -109,6 +117,8 @@ func LoadSettings(config backend.DataSourceInstanceSettings) (*Settings, error) 
 	settings := &Settings{
 		GrafanaURL:          strings.TrimRight(strings.TrimSpace(config.URL), "/"),
 		ServiceAccountToken: strings.TrimSpace(config.DecryptedSecureJSONData["serviceAccountToken"]),
+		BasicAuthUser:       strings.TrimSpace(jd.BasicAuthUser),
+		BasicAuthPassword:   config.DecryptedSecureJSONData["basicAuthPassword"],
 		QueryLinks:          jd.QueryLinks,
 		Folders:             jd.Folders,
 		Cache:               jd.Cache,

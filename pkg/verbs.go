@@ -1,9 +1,9 @@
 package main
 
 import (
-	"strconv"
-	"regexp"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,21 +76,32 @@ type SignalType struct {
 	Vis data.VisType `json:"-"`
 }
 
-// verbDialectOf maps a target datasource type to a verb dialect, mirroring
-// the filter layer's dialect maps. New dialects register here.
-func verbDialectOf(dsType string) (string, error) {
-	switch {
-	case promqlDialects[dsType]:
-		return "promql", nil
-	case lokiDialects[dsType]:
-		return "loki", nil
-	case pyroscopeDialects[dsType]:
-		return "pyroscope", nil
-	default:
-		return "", fmt.Errorf(
-			"the verb layer has no dialect for datasource type %q yet (known: prometheus, loki, pyroscope)",
-			dsType)
+// The verb catalog: every verb and aggregate metric synthesizeVerb answers.
+// The query editor offers the same lists (src/types.ts VERBS, VERB_METRICS);
+// TestVerbCatalogMatchesEditor keeps the two in step. The profile verbs
+// (profiles.go) are dispatched before synthesizeVerb and aren't listed here.
+var (
+	knownVerbs   = []string{"services", "dependencyGraph", "aggregate", "logs"}
+	knownMetrics = []string{
+		"service.call.rate", "service.p95.latency", "service.latency.histogram",
+		"service.resource", "service.call.resets", "service.call.samples", "service.call.raw",
+		"pipeline.spanmetrics.spans", "pipeline.accepted.spans", "pipeline.exported.spans", "pipeline.written.spans",
+		"dependency.call.rate", "dependency.error.rate", "dependency.p95.latency",
+		"log.volume",
 	}
+)
+
+// verbDialectOf maps a target datasource type to a verb dialect: the filter
+// layer's dialectOf, plus pyroscope, which only the profile verbs read.
+func verbDialectOf(dsType string) (string, error) {
+	if d, ok := dialectOf(dsType); ok {
+		return d, nil
+	}
+	if pyroscopeDialects[dsType] {
+		return "pyroscope", nil
+	}
+	return "", fmt.Errorf(
+		"the verb layer has no dialect for datasource type %q yet (known: prometheus, loki, pyroscope)", dsType)
 }
 
 // rangeFor is the duration string a count_over_time style verb looks back
@@ -156,20 +167,34 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 
 	switch {
 	case oq.Verb == "services":
+		// One labeled numeric series per service: callers (app-drilldown's
+		// fleet query) read the service_name label off each number field, so
+		// this stays numeric-multi rather than a table with a string column.
+		// The value is the service's activity over the range — span calls,
+		// or log lines — so each row says something about that service.
+		var what string
 		switch dialect {
 		case "promql":
-			expr = fmt.Sprintf("count by (service_name) (count_over_time(%s{%s}[%s]))",
+			expr = fmt.Sprintf("sum by (service_name) (increase(%s{%s}[%s]))",
 				spanMetricsCalls, filterSel(), rangeFor(q))
+			what = "Span calls per service over the range"
 		case "loki":
 			expr = fmt.Sprintf("sum by (service_name) (count_over_time({service_name=~\".+\"}%s[%s]))",
 				filterSel(), rangeFor(q))
+			what = "Log lines per service over the range"
+		}
+		ft := data.FrameTypeNumericMulti
+		if series {
+			ft = data.FrameTypeTimeSeriesMulti
 		}
 		sig = SignalType{
-			Signals: []string{"metrics"},
-			GrafanaType: data.FrameTypeTable,
+			Signals:     []string{"metrics"},
+			GrafanaType: ft,
 			Vis:         data.VisTypeTable,
 		}
-		meta = models.Metadata{DisplayName: "services", Unit: "short"}
+		// Named by the series' own label, not a fixed "services" that would
+		// give every column the same name.
+		meta = models.Metadata{DisplayName: "${__field.labels.service_name}", Unit: "short", Description: what}
 	case oq.Verb == "dependencyGraph":
 		if dialect != "promql" {
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("dependencyGraph has no %q recipe yet", dialect)
@@ -182,7 +207,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 				", \"destination\", \"$1\", \"server\", \"(.*)\")",
 			serviceGraph, filterSel(), intervalFor(q))
 		sig = SignalType{
-			Signals: []string{"traces"},
+			Signals:     []string{"traces"},
 			DerivedFrom: []string{"traces->metrics"},
 			GrafanaType: data.FrameTypeTable,
 			Vis:         data.VisTypeNodeGraph,
@@ -192,7 +217,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		if dialect != "loki" {
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("logs has no %q recipe (it reads Loki)", dialect)
 		}
-		sel, err := logSelector(oq)
+		sel, err := logSelector(oq, statusMapping)
 		if err != nil {
 			return nil, SignalType{}, models.Metadata{}, err
 		}
@@ -227,7 +252,7 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 		} else if !canonicalKey.MatchString(by) {
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf("aggregate: %q is not a canonical key", by)
 		}
-		sel, err := logSelector(oq)
+		sel, err := logSelector(oq, statusMapping)
 		if err != nil {
 			return nil, SignalType{}, models.Metadata{}, err
 		}
@@ -341,22 +366,20 @@ func synthesizeVerb(oq models.ObjectQuery, q backend.DataQuery, statusMapping ma
 			by = "destination"
 		default:
 			return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
-				"metric %q is not in the verb dictionary yet (known: service.call.rate, service.p95.latency, "+
-					"service.latency.histogram, service.resource, service.call.resets, service.call.samples, service.call.raw, "+
-					"pipeline.spanmetrics.spans, pipeline.accepted.spans, pipeline.exported.spans, pipeline.written.spans, dependency.call.rate, dependency.error.rate, dependency.p95.latency)", metricParam)
+				"metric %q is not in the verb dictionary yet (known: %s)", metricParam, strings.Join(knownMetrics, ", "))
 		}
 		if by != "" {
 			legend = "{{" + strings.ReplaceAll(by, ",", "}} {{") + "}}"
 		}
 		sig = SignalType{
-			Signals: []string{"metrics"},
+			Signals:     []string{"metrics"},
 			DerivedFrom: []string{"traces->metrics"},
 			GrafanaType: data.FrameTypeTimeSeriesLong,
 			Vis:         data.VisTypeGraph,
 		}
 	default:
 		return nil, SignalType{}, models.Metadata{}, fmt.Errorf(
-			"unknown verb %q (known: services, dependencyGraph, aggregate, logs)", oq.Verb)
+			"unknown verb %q (known: %s)", oq.Verb, strings.Join(knownVerbs, ", "))
 	}
 
 	if selErr != nil {
@@ -503,7 +526,9 @@ const levelPipeline = ` | json lvl="level" | drop __error__, __error_details__ |
 // it (so it matches stream labels and structured metadata like
 // detected_level alike), several = values of one key OR together, and the
 // search parameter is a case-insensitive substring match on the line.
-func logSelector(oq models.ObjectQuery) (string, error) {
+// status.code and trace.id compile exactly as on links (compileFilter): the
+// fleet's statusMapping for the one, a line filter for the other.
+func logSelector(oq models.ObjectQuery, statusMapping map[string]map[string]string) (string, error) {
 	type group struct {
 		key, op string
 		values  []string
@@ -532,8 +557,22 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 		idx[k] = g
 		groups = append(groups, g)
 	}
-	var stream, pipeline []string
+	var stream, pipeline, lines []string
 	for _, g := range groups {
+		if g.key == "status.code" || g.key == "trace.id" || g.key == "trace_id" {
+			for _, v := range g.values {
+				m, isLine, err := compileFilter("loki", models.Filter{Key: g.key, Op: g.op, Value: v}, statusMapping)
+				if err != nil {
+					return "", fmt.Errorf("filter %s: %w", g.key, err)
+				}
+				if isLine {
+					lines = append(lines, m)
+				} else {
+					pipeline = append(pipeline, m)
+				}
+			}
+			continue
+		}
 		label := lokiLogLabel(g.key)
 		var m string
 		switch g.op {
@@ -571,6 +610,9 @@ func logSelector(oq models.ObjectQuery) (string, error) {
 	sel := "{" + strings.Join(stream, ", ") + "}" + levelPipeline + stage
 	for _, p := range pipeline {
 		sel += " | " + p
+	}
+	for _, l := range lines {
+		sel += " |" + l
 	}
 	if search := first(oq.Params["search"], ""); search != "" {
 		sel += ` |~ "` + strEscape("(?i)"+regexp.QuoteMeta(search)) + `"`

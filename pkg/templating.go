@@ -11,17 +11,16 @@ import (
 // $name, ${name}, ${name:format}, [[name]] and [[name:format]], as Grafana writes them
 var variablePattern = regexp.MustCompile(`\$(\w+)|\$\{(\w+)(?::(\w+))?\}|\[\[(\w+)(?::(\w+))?\]\]`)
 
-// regexDatasources match multi-value variables with a regex, as their own templating does
-var regexDatasources = map[string]bool{"prometheus": true, "loki": true}
-
 // interpolate replaces the variables in every string of a query model. Variables it has no
 // value for, such as Grafana's $__interval, are left for the target datasource.
 func interpolate(model map[string]any, vars map[string]models.VarValue, dsType string) {
 	if len(vars) == 0 {
 		return
 	}
+	// PromQL and LogQL targets match multi-value variables with a regex, as
+	// their own templating does; the rest get Grafana's glob default.
 	defaultFormat := "glob"
-	if regexDatasources[dsType] {
+	if _, ok := dialectOf(dsType); ok {
 		defaultFormat = "regex"
 	}
 	var walk func(v any) any

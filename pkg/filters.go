@@ -35,7 +35,22 @@ var lokiDialects = map[string]bool{
 // NOT compiled: calls carrying filters to them ignore the filters, at debug
 // log level, rather than corrupting or failing panels that don't need them.
 func canCompileFilters(dsType string) bool {
-	return promqlDialects[dsType] || lokiDialects[dsType]
+	_, ok := dialectOf(dsType)
+	return ok
+}
+
+// dialectOf is the one place a datasource type maps to a query dialect:
+// filter compilation, multi-value variable formatting and the verb layer
+// all read it, so a type added to the maps above reaches all three.
+func dialectOf(dsType string) (string, bool) {
+	switch {
+	case promqlDialects[dsType]:
+		return "promql", true
+	case lokiDialects[dsType]:
+		return "loki", true
+	default:
+		return "", false
+	}
 }
 
 // compileFilters compiles canonical filters into one dialect fragment.
@@ -45,12 +60,9 @@ func canCompileFilters(dsType string) bool {
 // {sel}${__filters:raw}). Mixing the two kinds is an error: no link
 // template can host both, and silent mixing would corrupt the query.
 func compileFilters(dsType string, filters []models.Filter, overrides map[string]map[string]string) (string, error) {
-	if len(filters) == 0 || !canCompileFilters(dsType) {
+	dialect, ok := dialectOf(dsType)
+	if len(filters) == 0 || !ok {
 		return "", nil
-	}
-	dialect := "loki"
-	if promqlDialects[dsType] {
-		dialect = "promql"
 	}
 	parts := make([]string, 0, len(filters))
 	labelCount, lineCount := 0, 0
@@ -120,7 +132,7 @@ func compileFilter(dialect string, f models.Filter, overrides map[string]map[str
 
 // compileStatus maps the canonical status.code filter per dialect: the span
 // metrics' span_status label for the Prometheus family, severity_text for
-// Loki (semantic-contract §5's built-in mappings), overridden per fleet by
+// Loki (the built-in mappings), overridden per fleet by
 // the bridge datasource's jsonData.statusMapping fragments when provided
 // (written by the inventory generator from the fleet's recorded facts; a
 // fragment is a whole matcher, used verbatim for '=' and negated to '!='
@@ -166,10 +178,9 @@ func compileStatus(dialect string, f models.Filter, overrides map[string]map[str
 // once the real Loki labeling is wired.
 const lokiErrorSeverityRegex = `(?i)error`
 
-// dialectLabel maps one canonical key to the dialect's label, owning the
-// semantic contract's translation table (app-drilldown/docs/semantic-contract.md §5):
-// dotted keys label as underscored dimensions, per contract §4's spanmetrics
-// dimension allowlist.
+// dialectLabel maps one canonical (OpenTelemetry-style, dotted) key to the
+// dialect's label: dots become underscores, matching how span-metrics
+// generators name their dimensions (service.name -> service_name).
 func dialectLabel(key string) string {
 	return strings.ReplaceAll(key, ".", "_")
 }
