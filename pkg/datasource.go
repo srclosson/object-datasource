@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -135,10 +136,10 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 		return backend.ErrDataResponse(backend.StatusBadGateway, err.Error())
 	}
 	if d.settings.UsageEvents {
-		// Contract §7 platform-efficacy telemetry: one structured line per
-		// operation run. The link's tree path carries the service identity
-		// (folder + op), and both the drilldown and Aiden ride this
-		// chokepoint, so MTTI analytics can join across apps.
+		// Usage telemetry: one structured line per operation run. The link's
+		// tree path carries the service identity (folder + op), and
+		// drilldowns and agents all go through this chokepoint, so usage can
+		// be analyzed across every app that queries through the datasource.
 		ev := map[string]any{
 			"event":         "operation_run",
 			"org_id":        orgID,
@@ -151,17 +152,7 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 			"filtered":      len(oq.Filters) > 0,
 			"from_alert":    fromAlert,
 		}
-		backend.Logger.Info("usage event",
-			"org_id", orgID,
-			"link", link.Name,
-			"target_type", link.Datasource().Type,
-			"range_from_ms", q.TimeRange.From.UnixMilli(),
-			"range_to_ms", q.TimeRange.To.UnixMilli(),
-			"range_ms", q.TimeRange.To.Sub(q.TimeRange.From).Milliseconds(),
-			"latency_ms", time.Since(started).Milliseconds(),
-			"filtered", len(oq.Filters) > 0,
-			"from_alert", fromAlert)
-		d.usage.emit(ev)
+		d.recordUsage(ev)
 	}
 	for _, f := range res.Frames {
 		f.RefID = q.RefID
@@ -202,20 +193,14 @@ func (d *Datasource) verbQuery(ctx context.Context, orgID int64, oq models.Objec
 			"latency_ms":  time.Since(started).Milliseconds(),
 			"from_alert":  fromAlert,
 		}
-		backend.Logger.Info("usage event",
-			"org_id", orgID,
-			"verb", oq.Verb,
-			"target_type", oq.Target.Type,
-			"latency_ms", time.Since(started).Milliseconds(),
-			"from_alert", fromAlert)
-		d.usage.emit(ev)
+		d.recordUsage(ev)
 	}
 	for i, f := range res.Frames {
 		f.RefID = q.RefID
 		typed := *f
 		typed.Meta = &data.FrameMeta{
-			Type:                    sig.GrafanaType,
-			PreferredVisualization:  sig.Vis,
+			Type:                   sig.GrafanaType,
+			PreferredVisualization: sig.Vis,
 			Custom: map[string]any{
 				"otel_signal":  strings.Join(sig.Signals, ","),
 				"derived_from": strings.Join(sig.DerivedFrom, ","),
@@ -226,6 +211,22 @@ func (d *Datasource) verbQuery(ctx context.Context, orgID int64, oq models.Objec
 		res.Frames[i] = &typed
 	}
 	return res
+}
+
+// recordUsage writes one usage event: the structured log line and the pushed
+// event carry the same map, so they can't disagree.
+func (d *Datasource) recordUsage(ev map[string]any) {
+	keys := make([]string, 0, len(ev))
+	for k := range ev {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	kv := make([]any, 0, 2*len(keys))
+	for _, k := range keys {
+		kv = append(kv, k, ev[k])
+	}
+	backend.Logger.Info("usage event", kv...)
+	d.usage.emit(ev)
 }
 
 // innerQuery is the link's query as the target datasource expects it, with the fields

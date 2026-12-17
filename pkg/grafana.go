@@ -17,7 +17,7 @@ import (
 )
 
 // errNoCredentials means there is no way to authenticate to Grafana's API
-var errNoCredentials = errors.New("the object datasource has no Grafana service account to query other datasources with. " +
+var errNoCredentials = errors.New("the object datasource has no Grafana credentials to query other datasources with. " +
 	"Paste a service account token into the datasource settings, or enable the externalServiceAccounts feature toggle " +
 	"and [auth] managed_service_accounts_enabled, then restart Grafana")
 
@@ -28,15 +28,25 @@ type grafanaAPI struct {
 	settings *models.Settings
 }
 
-// target is Grafana's API base URL and the token to call it with. A token pasted into the
-// settings wins over the managed service account Grafana gives the plugin.
-func (g grafanaAPI) target(ctx context.Context) (string, string, error) {
+// auth is how the plugin proves itself to Grafana's API: either a bearer token, or a user's
+// username and password.
+type auth struct {
+	token string
+	user  string
+	pass  string
+}
+
+// target is Grafana's API base URL and the credentials to call it with. A token pasted into
+// the settings wins over basic auth, which wins over the managed service account Grafana
+// gives the plugin. Basic auth is what makes queries run in any org: the org id of every
+// request (X-Grafana-Org-Id) applies to the user, while a token is bound to one org.
+func (g grafanaAPI) target(ctx context.Context) (string, auth, error) {
 	cfg := backend.GrafanaConfigFromContext(ctx)
 	base := g.settings.GrafanaURL
 	if base == "" {
 		appURL, err := cfg.AppURL()
 		if err != nil {
-			return "", "", fmt.Errorf("can't find Grafana's URL (%w); set it in the datasource settings", err)
+			return "", auth{}, fmt.Errorf("can't find Grafana's URL (%w); set it in the datasource settings", err)
 		}
 		base = strings.TrimRight(appURL, "/")
 	}
@@ -44,15 +54,20 @@ func (g grafanaAPI) target(ctx context.Context) (string, string, error) {
 	if token == "" {
 		token, _ = cfg.PluginAppClientSecret()
 	}
-	if token == "" {
-		return "", "", errNoCredentials
+	switch {
+	case token != "":
+		return base, auth{token: token}, nil
+	case g.settings.BasicAuthUser != "" && g.settings.BasicAuthPassword != "":
+		return base, auth{user: g.settings.BasicAuthUser, pass: g.settings.BasicAuthPassword}, nil
+	case g.settings.BasicAuthUser != "" || g.settings.BasicAuthPassword != "":
+		return "", auth{}, errors.New("basic auth needs both a username and a password; one of them is missing")
 	}
-	return base, token, nil
+	return "", auth{}, errNoCredentials
 }
 
 // do sends a request to Grafana's API and returns the status and body
 func (g grafanaAPI) do(ctx context.Context, orgID int64, method, path string, body []byte, headers ...string) (int, []byte, error) {
-	base, token, err := g.target(ctx)
+	base, credentials, err := g.target(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -62,7 +77,11 @@ func (g grafanaAPI) do(ctx context.Context, orgID int64, method, path string, bo
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	if credentials.token != "" {
+		req.Header.Set("Authorization", "Bearer "+credentials.token)
+	} else {
+		req.SetBasicAuth(credentials.user, credentials.pass)
+	}
 	if orgID > 0 {
 		req.Header.Set("X-Grafana-Org-Id", strconv.FormatInt(orgID, 10))
 	}
@@ -123,9 +142,9 @@ func apiError(status int, raw []byte) error {
 	}
 	switch status {
 	case http.StatusUnauthorized:
-		return fmt.Errorf("Grafana rejected the service account token (HTTP 401): %s", msg.Message)
+		return fmt.Errorf("Grafana rejected the datasource's credentials (HTTP 401): %s", msg.Message)
 	case http.StatusForbidden:
-		return fmt.Errorf("the service account isn't allowed to do this (HTTP 403): %s", msg.Message)
+		return fmt.Errorf("the datasource's credentials aren't allowed to do this (HTTP 403): %s", msg.Message)
 	}
 	return fmt.Errorf("Grafana's API failed (HTTP %d): %s", status, msg.Message)
 }

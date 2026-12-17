@@ -25,13 +25,20 @@ backend looks the link up in the datasource settings each time a query runs and 
 query to its target datasource through Grafana's `/api/ds/query`, so editing a link updates every
 panel and alert that uses it.
 
-The backend authenticates to Grafana's API as a service account:
+The backend authenticates to Grafana's API in one of three ways, in this order:
 
-- **Managed (preferred):** with the `externalServiceAccounts` feature toggle and
-  `[auth] managed_service_accounts_enabled = true`, Grafana creates one for the plugin from the
-  `iam` permissions in `plugin.json`.
-- **Pasted:** otherwise, create a service account that can read and query the target
-  datasources, and paste its token into the datasource settings.
+- **Pasted service account token:** create a service account that can read and query the
+  target datasources, and paste its token into the datasource settings.
+- **Basic auth:** set a Grafana user's name and password in the datasource settings instead
+  (requires `[auth.basic] enabled = true`). Queries then run as that user, in every
+  organization the user belongs to — unlike a token, which is bound to one org. This is how
+  one datasource instance serves multiple organizations.
+- **Managed:** with the `externalServiceAccounts` feature toggle and
+  `[auth] managed_service_accounts_enabled = true`, Grafana creates a service account for the
+  plugin from the `iam` permissions in `plugin.json`.
+
+Every query carries the org id of the caller in `X-Grafana-Org-Id`; with basic auth this
+switches the organization the queries run in, and with any token it is ignored.
 
 Queries run as that service account, not as the viewer: anyone who can use this datasource sees
 what its links return. Give the service account only the datasources the links need.

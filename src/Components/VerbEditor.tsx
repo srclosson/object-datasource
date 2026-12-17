@@ -1,7 +1,7 @@
 import React from 'react';
 import { InlineField, InlineFieldRow, InlineSwitch, Select, Input } from '@grafana/ui';
 import { getDataSourceSrv } from '@grafana/runtime';
-import { ObjectQuery, VERBS, VERB_METRICS, Verb } from '../types';
+import { CanonicalFilter, ObjectQuery, VERBS, VERB_METRICS, VERB_TARGET_TYPES, Verb } from '../types';
 
 // The verb editor: pick a question (verb), the datasource it should be asked of,
 // and the verb's canonical parameters. The backend synthesizes the whole query
@@ -11,18 +11,28 @@ const verbLabels: Record<Verb, string> = {
   services: 'Services — what exists?',
   dependencyGraph: 'Service graph — who talks to whom?',
   aggregate: 'Aggregate — how much / how fast?',
+  logs: 'Logs — what did it say?',
+};
+
+/** The service.name = filter the Loki verbs select their stream with */
+const serviceOf = (filters: CanonicalFilter[] = []) =>
+  filters.find((f) => f.key === 'service.name' && f.op === '=')?.value ?? '';
+
+const withService = (filters: CanonicalFilter[] = [], service: string): CanonicalFilter[] => {
+  const rest = filters.filter((f) => !(f.key === 'service.name' && f.op === '='));
+  return service ? [{ key: 'service.name', op: '=', value: service }, ...rest] : rest;
 };
 
 const verbTargets = () =>
   getDataSourceSrv()
     .getList()
-    .filter((ds) =>
-      ['prometheus', 'victoriametrics', 'grafana-victoriametrics-datasource', 'loki'].includes(ds.type)
-    )
+    .filter((ds) => VERB_TARGET_TYPES.includes(ds.type))
     .map((ds) => ({ label: `${ds.name} (${ds.type})`, value: ds.uid, type: ds.type }));
 
 export const VerbEditor = ({ query, onChange, onRunQuery }: Props) => {
   const verb = query.verb;
+  const metric = query.params?.metric ? String(query.params.metric) : undefined;
+  const needsService = verb === 'logs' || (verb === 'aggregate' && metric === 'log.volume');
   const target = query.target?.uid
     ? verbTargets().find((t) => t.value === query.target?.uid)
     : undefined;
@@ -62,7 +72,7 @@ export const VerbEditor = ({ query, onChange, onRunQuery }: Props) => {
               width={34}
               aria-label="Aggregate metric"
               options={VERB_METRICS}
-              value={query.params?.metric ? String(query.params.metric) : undefined}
+              value={metric}
               onChange={(m) => {
                 onChange({ ...query, verb, params: { ...query.params, metric: m?.value ?? '' } });
                 onRunQuery();
@@ -76,6 +86,30 @@ export const VerbEditor = ({ query, onChange, onRunQuery }: Props) => {
               onChange={(e) =>
                 onChange({ ...query, verb, params: { ...query.params, by: e.currentTarget.value } })
               }
+              onBlur={onRunQuery}
+            />
+          </InlineField>
+          {metric?.startsWith('dependency.') && (
+            <InlineField label="Source service" labelWidth={14} tooltip="The service whose outbound calls to show">
+              <Input
+                width={24}
+                value={query.params?.source ? String(query.params.source) : ''}
+                onChange={(e) =>
+                  onChange({ ...query, verb, params: { ...query.params, source: e.currentTarget.value } })
+                }
+                onBlur={onRunQuery}
+              />
+            </InlineField>
+          )}
+        </InlineFieldRow>
+      )}
+      {needsService && (
+        <InlineFieldRow>
+          <InlineField label="Service" labelWidth={14} tooltip="service.name: the Loki stream to read">
+            <Input
+              width={34}
+              value={serviceOf(query.filters)}
+              onChange={(e) => onChange({ ...query, filters: withService(query.filters, e.currentTarget.value) })}
               onBlur={onRunQuery}
             />
           </InlineField>

@@ -38,7 +38,7 @@ export const ConfigEditor = ({ options, onOptionsChange }: Props) => {
       </Field>
       <Field
         label="Service account token"
-        description="Used to run query links against other datasources. Leave empty when Grafana gives the plugin a managed service account (the externalServiceAccounts feature)."
+        description="Used to run query links against other datasources. Leave empty when Grafana gives the plugin a managed service account (the externalServiceAccounts feature). To query across multiple organizations, set up basic auth below instead."
       >
         <SecretInput
           width={50}
@@ -56,6 +56,37 @@ export const ConfigEditor = ({ options, onOptionsChange }: Props) => {
               ...options,
               secureJsonFields: { ...secureJsonFields, serviceAccountToken: false },
               secureJsonData: { ...secureJsonData, serviceAccountToken: '' },
+            })
+          }
+        />
+      </Field>
+      <Field
+        label="Basic auth user"
+        description="Alternative to a service account token: queries run as this Grafana user, in every organization that user belongs to. Requires [auth.basic] enabled = true."
+      >
+        <Input
+          width={50}
+          placeholder="admin"
+          value={jsonData.basicAuthUser ?? ''}
+          onChange={(e) => onOptionsChange({ ...options, jsonData: { ...jsonData, basicAuthUser: e.currentTarget.value } })}
+        />
+      </Field>
+      <Field label="Basic auth password" description="Used together with the user above, when no service account token is set.">
+        <SecretInput
+          width={50}
+          isConfigured={Boolean(secureJsonFields?.basicAuthPassword)}
+          value={secureJsonData?.basicAuthPassword ?? ''}
+          onChange={(e) =>
+            onOptionsChange({
+              ...options,
+              secureJsonData: { ...secureJsonData, basicAuthPassword: e.currentTarget.value },
+            })
+          }
+          onReset={() =>
+            onOptionsChange({
+              ...options,
+              secureJsonFields: { ...secureJsonFields, basicAuthPassword: false },
+              secureJsonData: { ...secureJsonData, basicAuthPassword: '' },
             })
           }
         />

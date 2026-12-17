@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,6 +18,16 @@ import (
 )
 
 const testToken = "test-token"
+
+// Basic auth credentials the fake Grafana also accepts
+const (
+	testBasicUser = "testuser"
+	testBasicPass = "testpass"
+)
+
+func testBasicAuth() string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(testBasicUser+":"+testBasicPass))
+}
 
 // fakeGrafana stands in for Grafana's API. It answers /api/ds/query with one frame per query,
 // and /api/datasources/uid/<uid> for the uids in known.
@@ -48,7 +59,7 @@ func newFakeGrafana(t *testing.T) *fakeGrafana {
 			_, _ = w.Write([]byte(`{"message":"nope"}`))
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer "+testToken {
+		if auth := r.Header.Get("Authorization"); auth != "Bearer "+testToken && auth != testBasicAuth() {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"message":"invalid API key"}`))
 			return
@@ -217,8 +228,8 @@ func TestQueryErrors(t *testing.T) {
 	}{
 		"deleted link": {testToken, `{"linkId": "nope", "name": "plant.old"}`, `"plant.old" no longer exists`},
 		"no link":      {testToken, `{}`, "no query link selected"},
-		"bad token":    {"wrong", `{"linkId": "l1"}`, "rejected the service account token"},
-		"no token":     {"", `{"linkId": "l1"}`, "no Grafana service account"},
+		"bad token":    {"wrong", `{"linkId": "l1"}`, "rejected the datasource's credentials"},
+		"no token":     {"", `{"linkId": "l1"}`, "no Grafana credentials"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ds := newTestDatasource(t, g.URL, tc.token, testLinks)
@@ -252,5 +263,77 @@ func TestCheckHealth(t *testing.T) {
 	}
 	if res := check("", `{}`); res.Status != backend.HealthStatusError {
 		t.Errorf("want an error without a token, got %s", res.Message)
+	}
+}
+
+// basicAuthSettings builds a datasource configured with basic auth (and optionally a pasted
+// token), so tests can exercise which credential wins
+func basicAuthSettings(url, token string) *Datasource {
+	inst, err := NewDatasource(context.Background(), backend.DataSourceInstanceSettings{
+		URL: url,
+		JSONData: []byte(`{"queryLinks": [
+			{"id": "l1", "name": "plant.line1.temp", "uid": "prom",
+			 "query": {"refId": "x", "expr": "temp{line=\"1\"}", "datasource": {"uid": "prom", "type": "prometheus"}}}
+		], "basicAuthUser": "` + testBasicUser + `"}`),
+		DecryptedSecureJSONData: map[string]string{
+			"serviceAccountToken": token,
+			"basicAuthPassword":   testBasicPass,
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return inst.(*Datasource)
+}
+
+// headerOf finds the last request's captured Authorization header
+func lastAuthHeader(g *fakeGrafana) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.headers) == 0 {
+		return ""
+	}
+	return g.headers[len(g.headers)-1].Get("Authorization")
+}
+
+func TestBasicAuthRunsQueriesWhenNoTokenIsSet(t *testing.T) {
+	g := newFakeGrafana(t)
+	ds := basicAuthSettings(g.URL+"/", "")
+
+	res := runQuery(t, ds, "A", `{"linkId": "l1", "name": "plant.line1.temp"}`)
+	if res.Error != nil {
+		t.Fatalf("unexpected error: %v", res.Error)
+	}
+	if got := lastAuthHeader(g); got != testBasicAuth() {
+		t.Errorf("want basic auth header, got %q", got)
+	}
+}
+
+func TestPastedTokenWinsOverBasicAuth(t *testing.T) {
+	g := newFakeGrafana(t)
+	ds := basicAuthSettings(g.URL+"/", testToken)
+
+	res := runQuery(t, ds, "A", `{"linkId": "l1", "name": "plant.line1.temp"}`)
+	if res.Error != nil {
+		t.Fatalf("unexpected error: %v", res.Error)
+	}
+	if got := lastAuthHeader(g); got != "Bearer "+testToken {
+		t.Errorf("want the pasted token to win, got %q", got)
+	}
+}
+
+func TestBasicAuthNeedsBothParts(t *testing.T) {
+	g := newFakeGrafana(t)
+	inst, err := NewDatasource(context.Background(), backend.DataSourceInstanceSettings{
+		URL:                     g.URL,
+		JSONData:                []byte(`{"basicAuthUser": "` + testBasicUser + `"}`),
+		DecryptedSecureJSONData: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = inst.(*Datasource).grafana.do(context.Background(), 1, http.MethodGet, "/api/datasources", nil)
+	if err == nil || !strings.Contains(err.Error(), "username and a password") {
+		t.Errorf("want an error about the missing half, got %v", err)
 	}
 }

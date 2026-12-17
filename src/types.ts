@@ -36,15 +36,27 @@ export interface ObjectQuery extends DataQuery {
   params?: Record<string, string | string[]>;
 }
 
-/** Verbs currently provided (ΔV1) */
-export type Verb = 'services' | 'dependencyGraph' | 'aggregate';
+/**
+ * The verb catalog, mirroring the backend's (pkg/verbs.go knownVerbs,
+ * knownMetrics, and pkg/filters.go's dialect maps).
+ * TestVerbCatalogMatchesEditor fails when the two drift apart.
+ */
+export type Verb = 'services' | 'dependencyGraph' | 'aggregate' | 'logs';
 
-export const VERBS: Verb[] = ['services', 'dependencyGraph', 'aggregate'];
+export const VERBS: Verb[] = ['services', 'dependencyGraph', 'aggregate', 'logs'];
+
+/** Datasource types a verb can be asked of */
+export const VERB_TARGET_TYPES = ['prometheus', 'victoriametrics', 'grafana-victoriametrics-datasource', 'loki'];
 
 /** Canonical metrics the aggregate verb knows (the dictionary's first entries) */
 export const VERB_METRICS = [
   { value: 'service.call.rate', label: 'Call rate per service (req/s)' },
   { value: 'service.p95.latency', label: 'p95 latency per service (ms)' },
+  { value: 'service.latency.histogram', label: 'Spans per duration bucket' },
+  { value: 'dependency.call.rate', label: 'Outbound call rate per destination (req/s)' },
+  { value: 'dependency.error.rate', label: 'Outbound error rate per destination (req/s)' },
+  { value: 'dependency.p95.latency', label: 'Outbound p95 latency per destination (ms)' },
+  { value: 'log.volume', label: 'Log lines (Loki)' },
 ];
 
 /**
@@ -55,6 +67,8 @@ export interface ObjectDataSourceOptions extends DataSourceJsonData {
   /** Metadata of folders in the tree, by path; links inherit it */
   folders?: Record<string, Metadata>;
   cache?: CacheSettings;
+  /** Name of a Grafana user whose credentials run query links; used when no service account token is set. Works in every org the user belongs to. */
+  basicAuthUser?: string;
 }
 
 export interface CacheSettings {
@@ -70,6 +84,8 @@ export interface CacheSettings {
  */
 export interface ObjectSecureJsonData {
   serviceAccountToken?: string;
+  /** Password of a Grafana user running query links; used when no service account token is set */
+  basicAuthPassword?: string;
   redisPassword?: string;
 }
 

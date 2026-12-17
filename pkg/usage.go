@@ -12,7 +12,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 )
 
-// usageEmitter ships the platform-efficacy events (contract §7) straight to
+// usageEmitter ships the usage events (one per operation run) straight to
 // Loki's push API, so they are queryable next to the telemetry they describe.
 // Labels stay cardinality-safe — the event details ride the line as JSON.
 type usageEmitter struct {
