@@ -90,14 +90,16 @@ dictionary is one YAML entry per canonical metric with per-source recipes
 (native for OTel-shaped stores, derived for the Prometheus/legacy world).
 First dictionary: ~20 canonical host + k8s metrics. Sources known to need
 recipes: node_exporter (`node_*`), kube-state-metrics (`kube_*`), cAdvisor
-(`container_*`).
+(`container_*`). How the dictionary is generated where it can be, and curated
+where it can't, is §10.
 
 ### 4b. Fleet overrides
 
 The existing per-fleet status-mapping mechanism (`jsonData.statusMapping`)
 generalizes: any recipe may be overridden per datasource instance, for
 estates whose real data violates the canonical mapping. Written by the
-inventory generator as today.
+inventory generator as today, and by discovery proposals once an admin
+approves them (§10e).
 
 ## 5. Capability discovery
 
@@ -114,6 +116,8 @@ dependency-links?).
 - The capability block is also what makes the metadata layer honest: the
   tree can show "this folder's links need aggregation; this datasource has
   it."
+- Which canonical metrics a datasource can answer, and from which source, is
+  the semantic-layer discovery of §10e.
 
 ## 6. What rides along (the metadata/decoration model)
 
@@ -153,13 +157,17 @@ become generic *consumers*; anything product-specific is metadata, not code.
 4. **ΔV4 — Tempo + TraceQL; dictionary growth; LLM-shaped consumers** (agents
    call the same verbs — the vocabulary doubles as the agent API surface).
 
+Dictionary growth has its own track, ΔS1–ΔS5 (§10g), which can run alongside
+these phases.
+
 ## 9. What could sink it (named now, so it doesn't sink us later)
 
 - **Aggregation semantics per dialect** — the recipes are the bulk of the
   work; keep each recipe small and unit-tested like `compileStatus` is
   today.
 - **Semconv versioning** — pin the dictionary's semconv version per
-  datasource instance; version bumps are a migration, not a surprise.
+  datasource instance; version bumps are a migration, not a surprise
+  (generated deprecation renames carry old data forward: §10a).
 - **Grafana alerting integration** — verb queries must satisfy the alerting
   data-frame pipeline; test early.
 - **Never put a model in the translation path.** Verb synthesis is
@@ -173,3 +181,170 @@ become generic *consumers*; anything product-specific is metadata, not code.
 - **Temptation to leak dialect** — the moment a caller can smuggle a raw
   PromQL string through a verb parameter, we lose the standard. Treat it as
   a contract violation, like mixed line-filters today.
+
+## 10. Auto-populating the semantic layer
+
+Today the canonical vocabulary is hand-maintained: `lokiLogLabels`,
+`serviceResourceLabels`, the span-metrics constants, `dialectLabel`'s
+dots-to-underscores rule, and the dictionary of §4a as it grows. That doesn't
+scale past a few sources. The aim of this section is to generate as much of
+the semantic layer as can be generated, curate the rest, and let each
+datasource discover which parts apply to the data it actually holds.
+
+### 10a. The vocabulary is OpenTelemetry's
+
+OpenTelemetry semantic conventions are the canonical vocabulary: the
+attribute keys filters use, the metric names `aggregate()` takes, their units,
+instrument types and enum values. They are also the only vocabulary published
+in machine-readable form. The semantic-conventions repository keeps its
+registry as YAML, which is what tools like Weaver generate code from.
+
+- **Generate, don't transcribe.** A pinned semconv version is turned into data
+  files (attributes, metrics, units, descriptions, enums) that the backend
+  embeds and the editor reads. The same test pattern as
+  `TestVerbCatalogMatchesEditor` keeps every consumer in step.
+- **Deprecations are a free migration map.** The registry marks deprecated
+  attributes with what replaced them (`http.method` → `http.request.method`).
+  Those entries become renames, so data written against an older semconv
+  version still answers today's canonical keys.
+
+### 10b. Renames and recipes
+
+Every mapping from a source onto the canonical layer is one of two kinds, and
+the split decides what can be automated:
+
+| Kind | What it is | Example | Who writes it |
+|------|------------|---------|---------------|
+| **Rename** | the same quantity under another name | `service_name` ↔ `service.name`; `system.cpu.time` ↔ `system_cpu_time_seconds_total` | generated |
+| **Recipe** | a quantity derived with arithmetic | `system.cpu.utilization` from `rate(node_cpu_seconds_total[…])` by mode | curated |
+
+Renames are deterministic and come from registries. Recipes are judgement:
+rates, ratios, unit conversions and label reshaping that a person writes,
+reviews and tests. Not every rename is one-to-one either: node_exporter's
+`instance` (`host:9100`) maps to `host.name` only after the port is stripped.
+A rename can therefore carry a small, declarative value transform (strip a
+port, lower-case, add a prefix), never arbitrary code.
+
+### 10c. Sources and how each is harvested
+
+| Ecosystem | Machine-readable source | What it yields |
+|-----------|------------------------|----------------|
+| OTel semconv | registry YAML in the semantic-conventions repo | the canonical vocabulary itself; deprecation renames |
+| OTel Collector receivers | each receiver's `metadata.yaml` (the mdatagen input): metric names, units, types, attributes | native editions. `hostmetrics`, `kubeletstats` and `k8scluster` are close to semconv; many contrib receivers (mysql, redis, postgresql…) define their own names and need renames onto semconv where an equivalent exists |
+| OTel data stored in Prometheus | the OTel → Prometheus translation rules (dots to underscores, unit suffixes such as `_seconds` and `_ratio`, `_total` on counters) | a generated Prometheus edition of every OTel metric above. Prometheus 3 can keep UTF-8 names untranslated; discovery (10e) tells which one a datasource holds |
+| Prometheus exporters | none published; at runtime, Prometheus's metadata API returns HELP, TYPE and unit for scraped metrics | curated recipe packs for the few exporters that cover most fleets: node_exporter, kube-state-metrics, cAdvisor |
+| Telegraf | plugin READMEs (not machine-readable); output naming is regular: `measurement_field` with tags such as `host`, `cpu` | curated recipe packs for the core inputs: cpu, mem, disk, net, system |
+
+Generation runs offline, at development time (a `mage semantic:generate`
+target), never at query time. Its output is committed, reviewed in pull
+requests like code, and embedded into the binary.
+
+### 10d. The dictionary format
+
+One file per canonical metric. Generated fields and curated recipes live
+side by side, but in separate directories, so regeneration never overwrites
+anyone's recipe:
+
+    semantic/
+      generated/   # from semconv + receiver metadata; never edited by hand
+      recipes/     # curated; one file per source pack (node_exporter, telegraf…)
+
+An entry, with one generated edition and two curated ones:
+
+```yaml
+metric: system.cpu.utilization       # canonical name (semconv)
+semconv: "1.x"                        # pinned registry version
+unit: "1"
+instrument: gauge
+attributes: [cpu.mode, cpu.logical_number, host.name]
+editions:
+  - id: otel-hostmetrics/prometheus
+    kind: rename                      # generated
+    fingerprint: system_cpu_utilization_ratio
+    # label names follow the receiver version's attributes (older ones use `state`)
+    labels: {cpu.mode: cpu_mode, cpu.logical_number: cpu_logical_number, host.name: host_name}
+  - id: node_exporter
+    kind: recipe                      # curated
+    fingerprint: node_cpu_seconds_total
+    promql: sum by ({{by}}) (rate(node_cpu_seconds_total{ {{filters}} }[{{rate}}]))
+    labels: {cpu.mode: mode, cpu.logical_number: cpu, host.name: instance}
+    transforms: {host.name: strip-port}
+  - id: telegraf/cpu
+    kind: recipe                      # curated
+    fingerprint: cpu_usage_idle
+    note: one metric per mode (cpu_usage_user, cpu_usage_system…), in percent;
+      the recipe unions them under a cpu.mode label and divides by 100
+```
+
+Recipe templates use the same placeholders the Go recipes fill today
+(compiled filters, group-by labels, rate window), with the same escaping
+rules (§7). Every curated recipe ships with a golden test: a fixed input
+gives a fixed query string, as `compileStatus`'s tests do now.
+
+### 10e. Discovery chooses the edition per datasource
+
+The dictionary says what *could* answer a canonical metric; discovery says
+what *does*, per datasource:
+
+1. **Fingerprint.** List the target's metric names (Prometheus
+   `label/__name__/values`, read through Grafana's datasource resource API
+   with the plugin's credentials) and match them against every edition's
+   fingerprint. Read units and types from the metadata API to confirm a
+   match rather than trusting the name alone.
+2. **Resolve conflicts.** A fleet can run node_exporter and `hostmetrics` at
+   once. Default precedence is native, then rename, then recipe; the admin
+   can override per metric.
+3. **Propose, then approve.** Discovery writes a *proposal*: which edition
+   answers each canonical metric, and which canonical metrics nothing
+   answers. The config editor shows it as a diff against the current fleet
+   overrides (§4b); the admin approves it, and only then is it stored in
+   `jsonData`. Nothing changes silently, which matters most for alert rules.
+4. **Re-run on demand.** A button in the config editor, and a check that
+   warns when an approved edition's fingerprint has disappeared (an
+   exporter was replaced), feeding capability discovery (§5).
+
+### 10f. Provenance
+
+Every synthesized frame says how it was made, extending the `derived_from`
+the verb layer already sets: `meta.custom.semantic` carries the canonical
+metric, the edition id and the semconv version. A drilldown can then show
+"CPU utilization (from node_exporter)", and a surprising graph can be traced
+to the recipe that produced it.
+
+### 10g. Phases
+
+1. **ΔS1 — generated vocabulary.** Generate attributes, metrics and
+   deprecation renames from a pinned semconv; replace the hand-written
+   tables (`lokiLogLabels`, `serviceResourceLabels`, the metric catalog)
+   with the generated data.
+2. **ΔS2 — receivers and the Prometheus translation.** Harvest the
+   receivers' `metadata.yaml`; generate the Prometheus edition of every OTel
+   metric, so OTel data stored in Prometheus resolves with no curation.
+3. **ΔS3 — the host-metrics triangle.** Curated recipes for OTel
+   `hostmetrics`, node_exporter and Telegraf across the ~20 host metrics of
+   §4a's first dictionary. One domain, three sources, exercising renames,
+   recipes and discovery end to end.
+4. **ΔS4 — discovery and approval** in the config editor (10e), with
+   provenance on frames (10f).
+5. **ΔS5 — widen.** kube-state-metrics, cAdvisor, more Telegraf inputs; for
+   the long tail of exporters, rename *suggestions* drafted at development
+   time from HELP text and receiver metadata (a cheap model is fine here),
+   reviewed and tested before they are committed, per §9's rule that no
+   model sits in the translation path.
+
+### 10h. Risks
+
+- **Semantics, not just names.** Temporality (cumulative vs delta), units
+  (seconds vs milliseconds, ratio vs percent) and attribute sets that don't
+  line up (node_exporter's `mode` vs semconv's `cpu.mode` values) are where
+  a recipe goes plausibly wrong. A plausible wrong graph is worse than an
+  error: recipes declare their unit and temporality, and discovery checks
+  them against the metadata API.
+- **Semconv churn.** Pinning (§9) plus generated deprecation renames keeps
+  upgrades a reviewed regeneration, not a surprise.
+- **Ambiguous fingerprints.** A metric name alone can collide across
+  exporters; fingerprints may require a label or a companion metric, and
+  discovery reports low-confidence matches instead of applying them.
+- **Recipe sprawl.** Curated packs stay limited to sources that cover most
+  fleets; everything else gets renames or nothing, and capability discovery
+  says so honestly.
