@@ -15,6 +15,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/instancemgmt"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/srclosson/object-datasource/pkg/models"
+	"github.com/srclosson/object-datasource/semantic"
 )
 
 var (
@@ -79,6 +80,13 @@ func (d *Datasource) query(ctx context.Context, orgID int64, q backend.DataQuery
 	if err := json.Unmarshal(q.JSON, &oq); err != nil {
 		return backend.ErrDataResponse(backend.StatusBadRequest, fmt.Sprintf("can't read the query: %v", err))
 	}
+	res := d.run(ctx, orgID, oq, q, fromAlert)
+	appendNotices(res.Frames, semconvNotices(semantic.Pinned(), oq))
+	return res
+}
+
+// run answers one parsed query: a verb, or a query link.
+func (d *Datasource) run(ctx context.Context, orgID int64, oq models.ObjectQuery, q backend.DataQuery, fromAlert bool) backend.DataResponse {
 	if oq.Verb != "" {
 		return d.verbQuery(ctx, orgID, oq, q, fromAlert)
 	}

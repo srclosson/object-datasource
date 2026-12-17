@@ -103,6 +103,10 @@ mage -v           # build the backend for all platforms
 yarn typecheck && yarn lint && yarn test:ci && go test ./pkg/...
 ```
 
+The canonical vocabulary (OpenTelemetry semantic conventions, pinned in
+`semantic/internal/gen`) is generated into `semantic/generated/`. Never edit it by hand;
+regenerate it with `mage semantic:generate`, and bump the pinned version there.
+
 ### Running it locally
 
 With Docker installed, build the plugin once, then start a Grafana that loads it from `dist/`:

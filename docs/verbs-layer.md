@@ -313,10 +313,21 @@ to the recipe that produced it.
 
 ### 10g. Phases
 
-1. **ΔS1 — generated vocabulary.** Generate attributes, metrics and
-   deprecation renames from a pinned semconv; replace the hand-written
-   tables (`lokiLogLabels`, `serviceResourceLabels`, the metric catalog)
-   with the generated data.
+1. **ΔS1 — generated vocabulary** (implemented). `semantic/` embeds
+   `generated/semconv.json`: every registry attribute (type, enum members,
+   template keys, stability, deprecation) and metric (instrument, unit,
+   referenced attributes) of semconv 1.46.0, with the release archive's
+   SHA-256 pinned so the same version can't regenerate differently.
+   `mage semantic:generate` regenerates it; the version lives in
+   `semantic/internal/gen`. Queries whose filter or group-by keys are
+   deprecated get an info notice naming the replacement, and a test keeps
+   the hand-written key tables off deprecated keys.
+   Not replaced: `lokiLogLabels`, `serviceResourceLabels` and the verb
+   metric catalog turned out not to be semconv data. The first two map
+   canonical keys onto one fleet's label names (`namespace`, `pod`,
+   `cluster`), which is fleet-override and recipe territory (§4b, ΔS3); the
+   catalog names the verb layer's own derived metrics (`service.call.rate`),
+   which ΔS3's dictionary entries will define.
 2. **ΔS2 — receivers and the Prometheus translation.** Harvest the
    receivers' `metadata.yaml`; generate the Prometheus edition of every OTel
    metric, so OTel data stored in Prometheus resolves with no curation.
