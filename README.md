@@ -1,21 +1,21 @@
 # Object datasource
 ## Vision
 1. Have you ever had users that didn't know the details about how to make a query for a datasource, but needed information from that datasource?
-2. Do you just want to provide your users a drop down showing a model? Much like a folder structure? 
+2. Do you just want to provide your users a drop-down showing a model? Much like a folder structure? 
 
 ## What does it do?
-The object datasource tries to solve the problem between query creators (those knowledgable about the a query language) and query consumers (those knowledgable about the data a query produces)
-Ideally, everyone interacting with data is knowledgable as both a query creator, and query consumer, but this is often not the case.
+The object datasource tries to solve the problem between query creators (those knowledgeable about a query language) and query consumers (those knowledgeable about the data a query produces)
+Ideally, everyone interacting with data is knowledgeable as both a query creator, and query consumer, but this is often not the case.
 
-The object datasource allows query creators to create meaningful queryies, and associate them in a heiarchy that can be accessed by query consumers. 
-Query consumers (those who are knowledgable about how to use and interpret the data) then have much easier access to the data they need to be successful.
+The object datasource allows query creators to create meaningful queries, and associate them in a hierarchy that can be accessed by query consumers. 
+Query consumers (those who are knowledgeable about how to use and interpret the data) then have much easier access to the data they need to be successful.
 
 ## What does it look like?
 Query creators write queries in the datasource config like so:
 ![Query Config](https://github.com/srclosson/object-datasource/blob/main/src/img/query_editor_testdatadb.png?raw=true "Query configuration")
 
 
-Query consumers access the data through a tree like heirarchy like so:
+Query consumers access the data through a tree-like hierarchy like so:
 ![Query Selection](https://github.com/srclosson/object-datasource/blob/main/src/img/query_editor_selection.png?raw=true "Query selection")
 
 ## How it runs
@@ -105,17 +105,18 @@ yarn typecheck && yarn lint && yarn test:ci && go test ./pkg/...
 
 ### Running it locally
 
-The plugin runs in the local `aiden-grafana` container (<http://localhost:3333>), which mounts
-this repo's `dist/`. Start that stack with `../aiden-assistant/scripts/container-up.sh`, then:
+With Docker installed, build the plugin once, then start a Grafana that loads it from `dist/`:
 
 ```bash
-yarn deploy:local        # rebuild and restart the plugin's backend (a few seconds)
-yarn deploy:local:full   # also restart Grafana, so browsers load the new frontend
+yarn build && mage -v
+yarn server              # Grafana at http://localhost:3000, anonymous admin, unsigned plugin allowed
 ```
 
-Grafana caches the plugin's `module.js` in browsers by plugin version, which it reads at start-up.
-After a fast deploy, hard-reload the browser to see frontend changes. Don't restart
-`aiden-grafana` by itself: it comes back on a new IP that the services around it don't know.
+Keep `yarn dev` running for frontend changes and hard-reload the browser. After rebuilding the
+backend with `mage -v`, restart Grafana (`docker compose restart grafana`) so it starts the new
+binary. Set `GRAFANA_VERSION` (default `latest`) to test against another Grafana version.
+
+This setup turns on anonymous admin access: use it only on your own machine.
 
 ## Learn more
 
